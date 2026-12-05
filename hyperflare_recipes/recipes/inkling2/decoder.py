@@ -104,7 +104,7 @@ class PreparedLayer(torch.nn.Module):
         full_source = example("source", (tokens, text.hidden))
         local_source = full_source if rows is None else example("local_source", (local_tokens, text.hidden))
         local_routes = self._build_router(local_source, weights, text, metadata, tokens=local_tokens,
-            session=session, name=name, example=example)
+            session=session, name=name, example=example, examples=examples)
         full_routes = (local_routes if rows is None
                        else RouterScratch.allocate(tokens, device, experts=text.experts, top_k=text.experts_per_token))
         self.experts = self._build_experts(full_source, weights, full_routes, tokens=tokens, mode=mode,
@@ -123,7 +123,8 @@ class PreparedLayer(torch.nn.Module):
             sources=blocks + (2 if layer % text.residual_block == 0 else 1), eps=text.eps,
             session=session, name=name + ".mlp_input", addend=layer % text.residual_block != 0, examples=examples)
 
-    def _build_router(self, source, weights, text, metadata, *, tokens, session, name, example):
+    def _build_router(self, source, weights, text, metadata, *, tokens, session, name, example, examples=None):
+        del examples
         device = weights.router.device
         logits = example("router_logits", (tokens, text.experts), torch.float32)
         self.router_dtype = weights.router.dtype

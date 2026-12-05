@@ -54,8 +54,8 @@ class PreparedLoopLayer(PreparedLayer):
                     examples=examples) for i, (gate_w, norm_w) in enumerate(
                     zip((ctrl.q, ctrl.k, ctrl.v, ctrl.mlp), (*norms, weights.mlp_norm), strict=True)))
 
-    def _build_router(self, source, weights, text, metadata, *, tokens, session, name, example):
-        if splitk_router_eligible(source, weights.router, weights.correction, None, text.experts_per_token):
+    def _build_router(self, source, weights, text, metadata, *, tokens, session, name, example, examples=None):
+        if splitk_router_eligible(source, weights.router, weights.correction, text.experts_per_token):
             device = weights.router.device
             logits = example("router_logits", (tokens, text.experts), torch.float32)
             routes = RouterScratch.allocate(tokens, device, experts=text.experts, top_k=text.experts_per_token)
@@ -65,12 +65,12 @@ class PreparedLoopLayer(PreparedLayer):
             self.splitk_router = PreparedInkling2SplitKRouter(
                 source, weights.router, weights.correction, logits, routes.ids, routes.weights,
                 session=session, name=name + ".splitk_router", route_scale=text.route_scale,
-                num_valid_tokens=metadata.live_counts[:1],
+                num_valid_tokens=metadata.live_counts[:1], examples=examples,
             ).functional(session=session)
             return routes
         self.splitk_router = None
         return super()._build_router(source, weights, text, metadata, tokens=tokens, session=session,
-                                     name=name, example=example)
+                                     name=name, example=example, examples=examples)
 
     def _route(self, mlp_input, metadata):
         if self.splitk_router is not None:
