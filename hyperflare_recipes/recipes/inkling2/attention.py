@@ -27,6 +27,7 @@ from hyperflare_recipes.components.inkling2_relative_decode_ops import (
     supports_relative_decode,
 )
 from hyperflare_recipes.components.inkling2_relative_prefill_ops import (
+    PREFILL_BLOCK_ALIGN,
     PreparedRelativePrefillAttention,
     supports_relative_prefill,
 )
@@ -456,23 +457,12 @@ class PreparedAttention(torch.nn.Module):
                     sink_bf16_ex = example("inkling.attention.sink_bf16", (tokens, self.heads), torch.bfloat16)
                     self.use_sm120_decode = True
                     self.gate = None
-                    staged_k_ex = staged_v_ex = None
                     if self.local and mode == "verify":
                         counts_ex = example("inkling.attention.retain_counts", (requests,), torch.int32)
                         self._ring_window = PreparedRingWindow(
                             cache.key_rings, cache.value_rings, key, value, metadata,
                             ring=self.ring, window=self.window, tokens=tokens, mode="verify",
                             counts=counts_ex,
-                        )
-                        staged_k_ex = example(
-                            "inkling.attention.verify_staged_key",
-                            (requests, self.ring + decode_max_q, self.kv_heads, self.dim),
-                            KV_DTYPE,
-                        )
-                        staged_v_ex = example(
-                            "inkling.attention.verify_staged_value",
-                            (requests, self.ring + decode_max_q, self.kv_heads, self.dim),
-                            KV_DTYPE,
                         )
                     self.attention = PreparedRelativeDecodeAttention(
                         query=query,
@@ -490,8 +480,6 @@ class PreparedAttention(torch.nn.Module):
                         window=self.window,
                         softmax_scale=self.dim ** -0.5,
                         max_q_per_req=decode_max_q,
-                        staged_key=staged_k_ex,
-                        staged_value=staged_v_ex,
                         session=session,
                         workspace=workspace,
                         name=f"{name}.attention",
@@ -499,7 +487,12 @@ class PreparedAttention(torch.nn.Module):
                     ).functional(session=session)
                     return
             elif mode == "prefill" and tokens * self.heads * extent * 2 <= _SM120_MAX_PREFILL_BIAS_BYTES:
-                staged_cap = -(-(self.window + max(metadata.max_query_tokens, tokens)) // 64) * 64 if self.local else 0
+                staged_cap = (
+                    -(-(self.window + max(metadata.max_query_tokens, tokens)) // PREFILL_BLOCK_ALIGN)
+                    * PREFILL_BLOCK_ALIGN
+                    if self.local
+                    else 0
+                )
                 prefill_window = self.window if self.local else -1
                 if supports_relative_prefill(
                     query=query,
@@ -553,9 +546,7 @@ class PreparedAttention(torch.nn.Module):
                         query=query,
                         key_cache=prefill_key_cache,
                         value_cache=prefill_val_cache,
-                        page_table=None if self.local else metadata.page_table,
                         lengths=lengths,
-                        query_start_loc=metadata.query_start_loc,
                         relative_logits=rel_ex,
                         gate=gate_ex,
                         sink=sink_bf16_ex,
