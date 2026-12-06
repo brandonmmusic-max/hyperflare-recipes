@@ -14,7 +14,14 @@ from b12x.preparation import PreparedCall, plan_from_handle
 from ignition.preparation.scratch import prime_owners
 from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
 
-from .native_operator import is_sm120, operand_aligned, persistent_zero_buffer, resolve_scratch
+from .native_operator import (
+    is_sm120,
+    operand_aligned,
+    persistent_zero_buffer,
+    resolve_scratch,
+    valid_attention_sink,
+    valid_relative_logits,
+)
 
 
 def _relative_decode_module():
@@ -138,23 +145,13 @@ def supports_relative_decode(
         return False
     if new_value is not None and (new_value.dtype != torch.bfloat16 or not operand_aligned(new_value, 16)):
         return False
-    if relative_logits is not None and (
-        relative_logits.ndim != 3
-        or relative_logits.dtype != torch.bfloat16
-        or relative_logits.stride(-1) != 1
-        or tuple(relative_logits.shape[:2]) != tuple(query.shape[:2])
-        or int(relative_logits.shape[2]) != int(rel_extent)
+    if relative_logits is not None and not valid_relative_logits(
+        relative_logits, query, rel_extent=rel_extent
     ):
         return False
     if gate is not None and (gate.dtype != torch.bfloat16 or not operand_aligned(gate, 8)):
         return False
-    if sink is not None and (
-        sink.ndim not in (1, 2)
-        or sink.dtype != torch.bfloat16
-        or sink.stride(-1) != 1
-        or int(sink.shape[-1]) != int(query.shape[1])
-        or (sink.ndim == 2 and int(sink.shape[0]) not in (1, int(query.shape[0])))
-    ):
+    if sink is not None and not valid_attention_sink(sink, query):
         return False
     if gated is not None and (gated.dtype != torch.bfloat16 or not operand_aligned(gated, 8)):
         return False
@@ -201,23 +198,12 @@ class PreparedRelativeDecodeAttention:
         name: str,
         examples=None,
     ):
-        if (
-            relative_logits.ndim != 3
-            or relative_logits.dtype != torch.bfloat16
-            or relative_logits.stride(-1) != 1
-            or tuple(relative_logits.shape[:2]) != tuple(query.shape[:2])
-        ):
+        if not valid_relative_logits(relative_logits, query):
             raise ValueError(
                 "relative decode attention requires unit-stride 3-D BF16 relative_logits "
                 f"matching query leading shape {tuple(query.shape[:2])}"
             )
-        if (
-            sink.ndim not in (1, 2)
-            or sink.dtype != torch.bfloat16
-            or sink.stride(-1) != 1
-            or int(sink.shape[-1]) != int(query.shape[1])
-            or (sink.ndim == 2 and int(sink.shape[0]) not in (1, int(query.shape[0])))
-        ):
+        if not valid_attention_sink(sink, query):
             raise ValueError(
                 "relative decode attention requires unit-stride 1-D or 2-D BF16 sink "
                 f"with shape ({int(query.shape[1])},), (1, {int(query.shape[1])}), "

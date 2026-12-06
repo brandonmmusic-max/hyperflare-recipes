@@ -14,7 +14,14 @@ from b12x.preparation import PreparedCall, plan_from_handle
 from ignition.preparation.scratch import prime_owners
 from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
 
-from .native_operator import is_sm120, operand_aligned, persistent_zero_buffer, resolve_scratch
+from .native_operator import (
+    is_sm120,
+    operand_aligned,
+    persistent_zero_buffer,
+    resolve_scratch,
+    valid_attention_sink,
+    valid_relative_logits,
+)
 
 _BOUND_OPERAND = object()
 PREFILL_BLOCK_ALIGN = 64
@@ -116,25 +123,14 @@ def supports_relative_prefill(
     ):
         return False
     if relative_logits is not None:
-        if (
-            relative_logits.ndim != 3
-            or relative_logits.dtype != torch.bfloat16
-            or relative_logits.stride(-1) != 1
-            or tuple(relative_logits.shape[:2]) != tuple(query.shape[:2])
-        ):
+        if not valid_relative_logits(relative_logits, query):
             return False
         extent = int(relative_logits.shape[2])
     elif rel_extent is not None and rel_extent > 0:
         extent = int(rel_extent)
     else:
         return False
-    if sink is not None and (
-        sink.ndim not in (1, 2)
-        or sink.dtype != torch.bfloat16
-        or sink.stride(-1) != 1
-        or int(sink.shape[-1]) != int(query.shape[1])
-        or (sink.ndim == 2 and int(sink.shape[0]) not in (1, int(query.shape[0])))
-    ):
+    if sink is not None and not valid_attention_sink(sink, query):
         return False
     head_dim = int(query.shape[2])
     is_window = window > 0

@@ -52,6 +52,33 @@ def operand_aligned(tensor: torch.Tensor, align: int) -> bool:
     return all((stride * elem) % align == 0 for stride in tensor.stride()[:-1])
 
 
+def valid_relative_logits(
+    relative_logits: torch.Tensor,
+    query: torch.Tensor,
+    *,
+    rel_extent: int | None = None,
+) -> bool:
+    """Whether ``relative_logits`` is a unit-stride 3-D BF16 tensor matching ``query``."""
+    return (
+        relative_logits.ndim == 3
+        and relative_logits.dtype == torch.bfloat16
+        and relative_logits.stride(-1) == 1
+        and tuple(relative_logits.shape[:2]) == tuple(query.shape[:2])
+        and (rel_extent is None or int(relative_logits.shape[2]) == int(rel_extent))
+    )
+
+
+def valid_attention_sink(sink: torch.Tensor, query: torch.Tensor) -> bool:
+    """Whether ``sink`` is a unit-stride 1-D or 2-D BF16 per-head sink matching ``query``."""
+    return (
+        sink.ndim in (1, 2)
+        and sink.dtype == torch.bfloat16
+        and sink.stride(-1) == 1
+        and int(sink.shape[-1]) == int(query.shape[1])
+        and (sink.ndim == 1 or int(sink.shape[0]) in (1, int(query.shape[0])))
+    )
+
+
 def _persistent_example(
     examples,
     role: str,
