@@ -201,13 +201,13 @@ class PreparedRelativeDecodeAttention:
         if not valid_relative_logits(relative_logits, query):
             raise ValueError(
                 "relative decode attention requires unit-stride 3-D BF16 relative_logits "
-                f"matching query leading shape {tuple(query.shape[:2])}"
+                f"matching query leading shape {tuple(query.shape[:2])} on {query.device}"
             )
         if not valid_attention_sink(sink, query):
             raise ValueError(
                 "relative decode attention requires unit-stride 1-D or 2-D BF16 sink "
                 f"with shape ({int(query.shape[1])},), (1, {int(query.shape[1])}), "
-                f"or ({int(query.shape[0])}, {int(query.shape[1])})"
+                f"or ({int(query.shape[0])}, {int(query.shape[1])}) on {query.device}"
             )
 
         from b12x.attention import relative_decode

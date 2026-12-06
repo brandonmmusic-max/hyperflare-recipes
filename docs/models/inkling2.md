@@ -80,16 +80,15 @@ context, vision support, and bundled DSpark drafting (7 drafts default).
 - **Qualification and harnesses:** `inkling-2-mini` is qualified end to end on
   GB10 (SM121); `tml-d24-varloop-research` is untested on GB10. On RTX PRO 6000
   Blackwell Max-Q Workstation Edition (SM120), the 4D-TMA relative-attention,
-  vectorized residual-mix, and split-K router paths backed by
-  `local-inference-lab/flashinfer#131` pass unit parity checks in
-  `tests/recipes/test_inkling2_sm120_cuda.py`, remain inactive on clean
-  `uv.lock` installs until pinned, and are not yet qualified end to end through
-  locked-install `ignition export` and `flare run` with
-  `tests/server/test_inkling2_mini.py`. Without those SM120 operator paths (on
-  FlashInfer `994df9c4` and `NVIDIA/hyperflare-inference` revision `b9cac839`),
-  both `inkling-2-mini` and `tml-d24-varloop-research` passed the checkpoint
-  CUDA unit suites and exported-core plain, fixed-draft, and adaptive serving
-  tests. Generate vLLM reference fixtures with `qualify/inkling2_mini_reference.py` and
+  vectorized residual-mix, and split-K router paths backed by FlashInfer
+  `20081509` (pinned in `uv.lock`) are active on locked `uv.lock` installs, pass
+  unit parity checks in `tests/recipes/test_inkling2_sm120_cuda.py`, and are not
+  yet qualified end to end through locked-install `ignition export` and
+  `flare run` with `tests/server/test_inkling2_mini.py`. Without those SM120
+  operator paths (on FlashInfer `994df9c4` and `NVIDIA/hyperflare-inference`
+  revision `b9cac839`), both `inkling-2-mini` and `tml-d24-varloop-research`
+  passed the checkpoint CUDA unit suites and exported-core plain, fixed-draft,
+  and adaptive serving tests. Generate vLLM reference fixtures with `qualify/inkling2_mini_reference.py` and
   `qualify/inkling2_mini_vision_reference.py`, compare logits with
   `qualify/inkling2_mini_logits.py`, benchmark expert kernels with
   `scripts/benchmark_inkling2_mini_experts.py --snapshot PATH`, and run suites:

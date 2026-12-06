@@ -560,6 +560,7 @@ def test_prepared_relative_decode_validates_relative_logits_and_sink():
         torch.zeros((), dtype=torch.bfloat16, device=device),
         torch.zeros((96, 1024), dtype=torch.bfloat16, device=device),
         torch.zeros((2, 24, 1024), dtype=torch.bfloat16, device=device),
+        torch.zeros((4, 24, 1024), dtype=torch.bfloat16, device="meta"),
     ):
         with pytest.raises(ValueError, match="relative_logits"):
             decode_ops.PreparedRelativeDecodeAttention(**{**base_kwargs, "relative_logits": bad_rel})
@@ -571,9 +572,44 @@ def test_prepared_relative_decode_validates_relative_logits_and_sink():
         torch.zeros((1, 4, 24), dtype=torch.bfloat16, device=device),
         torch.zeros((4, 16), dtype=torch.bfloat16, device=device),
         torch.zeros((2, 24), dtype=torch.bfloat16, device=device),
+        torch.zeros((4, 24), dtype=torch.bfloat16, device="meta"),
     ):
         with pytest.raises(ValueError, match="sink"):
             decode_ops.PreparedRelativeDecodeAttention(**{**base_kwargs, "sink": bad_sink})
+
+    prefill_kwargs = dict(
+        query=query,
+        key_cache=cache,
+        value_cache=cache,
+        lengths=torch.tensor([2, 2], dtype=torch.int32, device=device),
+        relative_logits=good_rel,
+        gate=query,
+        sink=good_sink,
+        gated=query,
+        window=1024,
+        softmax_scale=128 ** -0.5,
+        session=object(),
+        workspace=object(),
+        name="bad_rel_prefill",
+    )
+    for bad_rel in (
+        torch.zeros((4, 24, 1024), dtype=torch.float16, device=device),
+        torch.zeros((4, 24, 2048), dtype=torch.bfloat16, device=device)[..., ::2],
+        torch.zeros((), dtype=torch.bfloat16, device=device),
+        torch.zeros((2, 24, 1024), dtype=torch.bfloat16, device=device),
+        torch.zeros((4, 24, 1024), dtype=torch.bfloat16, device="meta"),
+    ):
+        with pytest.raises(ValueError, match="relative_logits"):
+            prefill_ops.PreparedRelativePrefillAttention(**{**prefill_kwargs, "relative_logits": bad_rel})
+    for bad_sink in (
+        torch.zeros((4, 24), dtype=torch.float32, device=device),
+        torch.zeros((4, 48), dtype=torch.bfloat16, device=device)[:, ::2],
+        torch.zeros((), dtype=torch.bfloat16, device=device),
+        torch.zeros((2, 24), dtype=torch.bfloat16, device=device),
+        torch.zeros((4, 24), dtype=torch.bfloat16, device="meta"),
+    ):
+        with pytest.raises(ValueError, match="sink"):
+            prefill_ops.PreparedRelativePrefillAttention(**{**prefill_kwargs, "sink": bad_sink})
 
 
 def test_persistent_zero_buffer_deduplicates_in_examples():
