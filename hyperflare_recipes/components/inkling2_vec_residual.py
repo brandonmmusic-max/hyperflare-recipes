@@ -187,10 +187,15 @@ class PreparedVecResidualMix:
             raise ValueError("vectorized residual mix requires contiguous 16-byte aligned BF16 source activations")
         if (
             queries.dtype != torch.float32
+            or tuple(queries.shape) != (streams, hidden)
             or not queries.is_contiguous()
             or queries.data_ptr() % 16 != 0
         ):
-            raise ValueError("vectorized residual mix requires contiguous 16-byte aligned FP32 queries")
+            raise ValueError(
+                f"vectorized residual mix requires contiguous 16-byte aligned FP32 queries [{streams}, {hidden}]"
+            )
+        if not norms or not all(tuple(n.shape) == (hidden,) for n in norms):
+            raise ValueError(f"vectorized residual mix requires non-empty 1-D norm weights of shape ({hidden},)")
         self.tokens = tokens
         self.hidden = hidden
         self.sources = sources

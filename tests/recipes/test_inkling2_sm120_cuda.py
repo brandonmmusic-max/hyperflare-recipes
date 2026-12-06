@@ -101,6 +101,21 @@ def test_sm120_missing_b12x_symbol_falls_back_cleanly(monkeypatch):
     assert not vec_res_ops.supports_vec_residual_mix(4, 2304, 4, torch.device("cuda:0"))
 
 
+def _make_router_fake(shape, dtype, *, ptr=256, contiguous=True, device=None):
+    numel = 1
+    for dim in shape:
+        numel *= dim
+    return SimpleNamespace(
+        device=torch.device("cuda:0") if device is None else device,
+        shape=shape,
+        ndim=len(shape),
+        dtype=dtype,
+        numel=lambda n=numel: n,
+        is_contiguous=lambda: contiguous,
+        data_ptr=lambda: ptr,
+    )
+
+
 def test_splitk_router_rejects_zero_and_single_split_hidden(monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _index=None: (12, 0))
     monkeypatch.setattr(router_ops, "_has_splitk_router_kernel", lambda: True)
@@ -110,27 +125,9 @@ def test_splitk_router_rejects_zero_and_single_split_hidden(monkeypatch):
     assert router_ops._splitk_router_splits(128) == 2
 
     for hidden in (0, 64):
-        src = SimpleNamespace(
-            device=torch.device("cuda:0"),
-            shape=(4, hidden),
-            dtype=torch.bfloat16,
-            is_contiguous=lambda: True,
-            data_ptr=lambda: 256,
-        )
-        weight = SimpleNamespace(
-            device=torch.device("cuda:0"),
-            shape=(128, hidden),
-            dtype=torch.bfloat16,
-            is_contiguous=lambda: True,
-            data_ptr=lambda: 256,
-        )
-        bias = SimpleNamespace(
-            device=torch.device("cuda:0"),
-            shape=(128,),
-            dtype=torch.float32,
-            is_contiguous=lambda: True,
-            data_ptr=lambda: 256,
-        )
+        src = _make_router_fake((4, hidden), torch.bfloat16)
+        weight = _make_router_fake((128, hidden), torch.bfloat16)
+        bias = _make_router_fake((128,), torch.float32)
         assert not router_ops.splitk_router_eligible(src, weight, bias, top_k=8)
         with pytest.raises(ValueError, match="splits"):
             router_ops.PreparedInkling2SplitKRouter(
@@ -144,28 +141,10 @@ def test_splitk_router_rejects_invalid_experts(monkeypatch):
     monkeypatch.setattr(router_ops, "_has_splitk_router_kernel", lambda: True)
 
     hidden = 256
-    src = SimpleNamespace(
-        device=torch.device("cuda:0"),
-        shape=(4, hidden),
-        dtype=torch.bfloat16,
-        is_contiguous=lambda: True,
-        data_ptr=lambda: 256,
-    )
+    src = _make_router_fake((4, hidden), torch.bfloat16)
     for experts in (0, 8, 20, 1040):
-        weight = SimpleNamespace(
-            device=torch.device("cuda:0"),
-            shape=(experts, hidden),
-            dtype=torch.bfloat16,
-            is_contiguous=lambda: True,
-            data_ptr=lambda: 256,
-        )
-        bias = SimpleNamespace(
-            device=torch.device("cuda:0"),
-            shape=(experts,),
-            dtype=torch.float32,
-            is_contiguous=lambda: True,
-            data_ptr=lambda: 256,
-        )
+        weight = _make_router_fake((experts, hidden), torch.bfloat16)
+        bias = _make_router_fake((experts,), torch.float32)
         assert not router_ops.splitk_router_eligible(src, weight, bias, top_k=8)
         with pytest.raises(ValueError, match="experts"):
             router_ops.PreparedInkling2SplitKRouter(
@@ -173,21 +152,41 @@ def test_splitk_router_rejects_invalid_experts(monkeypatch):
                 session=None, name="invalid_experts", route_scale=2.5,
             )
 
-    max_weight = SimpleNamespace(
-        device=torch.device("cuda:0"),
-        shape=(1024, hidden),
-        dtype=torch.bfloat16,
-        is_contiguous=lambda: True,
-        data_ptr=lambda: 256,
-    )
-    max_bias = SimpleNamespace(
-        device=torch.device("cuda:0"),
-        shape=(1024,),
-        dtype=torch.float32,
-        is_contiguous=lambda: True,
-        data_ptr=lambda: 256,
-    )
+    max_weight = _make_router_fake((1024, hidden), torch.bfloat16)
+    max_bias = _make_router_fake((1024,), torch.float32)
     assert router_ops.splitk_router_eligible(src, max_weight, max_bias, top_k=8)
+
+
+def test_splitk_router_rejects_geometry_mismatches(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _index=None: (12, 0))
+    monkeypatch.setattr(router_ops, "_has_splitk_router_kernel", lambda: True)
+
+    good_src = _make_router_fake((4, 256), torch.bfloat16)
+    good_weight = _make_router_fake((128, 256), torch.bfloat16)
+    good_bias = _make_router_fake((128,), torch.float32)
+    assert router_ops.splitk_router_eligible(good_src, good_weight, good_bias, top_k=8)
+
+    bad_cases = (
+        (_make_router_fake((1, 4, 256), torch.bfloat16), good_weight, good_bias, "source"),
+        (_make_router_fake((9, 256), torch.bfloat16), good_weight, good_bias, "tokens"),
+        (good_src, _make_router_fake((128, 192), torch.bfloat16), good_bias, "weight"),
+        (good_src, _make_router_fake((1, 128, 256), torch.bfloat16), good_bias, "weight"),
+        (good_src, good_weight, _make_router_fake((1, 128), torch.float32), "bias"),
+        (good_src, good_weight, _make_router_fake((64,), torch.float32), "bias"),
+        (good_src, _make_router_fake((128, 256), torch.bfloat16, device=torch.device("cpu")), good_bias, "reside"),
+        (good_src, good_weight, _make_router_fake((128,), torch.float32, device=torch.device("cpu")), "reside"),
+        (good_src, _make_router_fake((128, 256), torch.float16), good_bias, "BF16"),
+        (good_src, good_weight, _make_router_fake((128,), torch.bfloat16), "FP32"),
+        (good_src, _make_router_fake((128, 256), torch.bfloat16, contiguous=False), good_bias, "contiguous"),
+        (good_src, _make_router_fake((128, 256), torch.bfloat16, ptr=258), good_bias, "16-byte aligned"),
+    )
+    for src, weight, bias, match in bad_cases:
+        assert not router_ops.splitk_router_eligible(src, weight, bias, top_k=8)
+        with pytest.raises(ValueError, match=match):
+            router_ops.PreparedInkling2SplitKRouter(
+                src, weight, bias,
+                session=None, name="bad_geometry", route_scale=2.5,
+            )
 
 
 def test_splitk_router_branch_skips_router_scratch_allocation(monkeypatch):
@@ -255,6 +254,15 @@ def test_splitk_router_validates_runtime_source():
     with pytest.raises(ValueError, match="16-byte aligned"):
         op(misaligned)
 
+    op.has_valid_tokens = True
+    op._validate_runtime_valid_tokens(torch.tensor([4], dtype=torch.int32))
+    with pytest.raises(ValueError, match="num_valid_tokens"):
+        op(good, num_valid_tokens=torch.tensor([4], dtype=torch.int64))
+    with pytest.raises(ValueError, match="num_valid_tokens"):
+        op(good, num_valid_tokens=torch.tensor([4, 2], dtype=torch.int32))
+    with pytest.raises(ValueError, match="num_valid_tokens"):
+        op(good, num_valid_tokens=torch.empty((1,), dtype=torch.int32, device="meta"))
+
 
 def test_vec_residual_mix_validates_session_and_alignment(monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _index=None: (12, 0))
@@ -286,6 +294,31 @@ def test_vec_residual_mix_validates_session_and_alignment(monkeypatch):
     with pytest.raises(ValueError, match="16-byte aligned"):
         vec_res_ops.PreparedVecResidualMix(
             aligned_src, unaligned_q, norms, sources=2, eps=1e-6, addend=False, session=object(), name="bad_q",
+        )
+    with pytest.raises(ValueError, match="queries"):
+        vec_res_ops.PreparedVecResidualMix(
+            aligned_src, make_fake((2, 256), torch.float32, ptr=256), norms,
+            sources=2, eps=1e-6, addend=False, session=object(), name="bad_q_streams",
+        )
+    with pytest.raises(ValueError, match="queries"):
+        vec_res_ops.PreparedVecResidualMix(
+            aligned_src, make_fake((1, 128), torch.float32, ptr=256), norms,
+            sources=2, eps=1e-6, addend=False, session=object(), name="bad_q_hidden",
+        )
+    with pytest.raises(ValueError, match="norm"):
+        vec_res_ops.PreparedVecResidualMix(
+            aligned_src, aligned_q, (make_fake((128,), torch.bfloat16, ptr=256),),
+            sources=2, eps=1e-6, addend=False, session=object(), name="bad_norm_hidden",
+        )
+    with pytest.raises(ValueError, match="norm"):
+        vec_res_ops.PreparedVecResidualMix(
+            aligned_src, aligned_q, (make_fake((1, 256), torch.bfloat16, ptr=256),),
+            sources=2, eps=1e-6, addend=False, session=object(), name="bad_norm_ndim",
+        )
+    with pytest.raises(ValueError, match="norm"):
+        vec_res_ops.PreparedVecResidualMix(
+            aligned_src, make_fake((0, 256), torch.float32, ptr=256), (),
+            sources=2, eps=1e-6, addend=False, session=object(), name="empty_norms",
         )
 
     # Verify runtime guard catches wrong source count, addend mismatch, wrong dtype, non-contiguity, and misalignment outside tracing.
@@ -464,6 +497,84 @@ def test_supports_relative_decode_rejects_non_bf16_operands(monkeypatch):
         assert not decode_ops.supports_relative_decode(**kwargs), f"expected {field} float16 rejection"
     assert len(calls) == 1
 
+    good_rel = FakeTensor((4, 24, 1024), torch.bfloat16, (24 * 1024, 1024, 1))
+    good_sink_2d = FakeTensor((4, 24), torch.bfloat16, (24, 1))
+    good_sink_1d = FakeTensor((24,), torch.bfloat16, (1,))
+    assert decode_ops.supports_relative_decode(**base_kwargs, relative_logits=good_rel, sink=good_sink_2d)
+    assert decode_ops.supports_relative_decode(**base_kwargs, relative_logits=good_rel, sink=good_sink_1d)
+    assert len(calls) == 3
+
+    for bad_rel in (
+        FakeTensor((4, 24, 1024), torch.float16, (24 * 1024, 1024, 1)),
+        FakeTensor((4, 24, 1024), torch.bfloat16, (24 * 1024, 1024, 2)),
+        FakeTensor((), torch.bfloat16, ()),
+        FakeTensor((96, 1024), torch.bfloat16, (1024, 1)),
+        FakeTensor((2, 24, 1024), torch.bfloat16, (24 * 1024, 1024, 1)),
+        FakeTensor((4, 24, 512), torch.bfloat16, (24 * 512, 512, 1)),
+    ):
+        assert not decode_ops.supports_relative_decode(**base_kwargs, relative_logits=bad_rel, sink=good_sink_2d)
+    for bad_sink in (
+        FakeTensor((4, 24), torch.float32, (24, 1)),
+        FakeTensor((4, 24), torch.bfloat16, (24, 2)),
+        FakeTensor((), torch.bfloat16, ()),
+        FakeTensor((1, 4, 24), torch.bfloat16, (96, 24, 1)),
+        FakeTensor((4, 16), torch.bfloat16, (16, 1)),
+        FakeTensor((2, 24), torch.bfloat16, (24, 1)),
+    ):
+        assert not decode_ops.supports_relative_decode(**base_kwargs, relative_logits=good_rel, sink=bad_sink)
+    assert len(calls) == 3
+
+
+def test_prepared_relative_decode_validates_relative_logits_and_sink():
+    device = torch.device("cpu")
+    query = torch.zeros((4, 24, 128), dtype=torch.bfloat16, device=device)
+    new_kv = torch.zeros((4, 4, 128), dtype=torch.bfloat16, device=device)
+    cache = torch.zeros((2, 1152, 4, 128), dtype=torch.float8_e4m3fn, device=device)
+    metadata = SimpleNamespace(starts=torch.zeros((2,), dtype=torch.int64, device=device))
+    good_rel = torch.zeros((4, 24, 1024), dtype=torch.bfloat16, device=device)
+    good_sink = torch.zeros((4, 24), dtype=torch.bfloat16, device=device)
+    base_kwargs = dict(
+        query=query,
+        new_key=new_kv,
+        new_value=new_kv,
+        key_cache=cache,
+        value_cache=cache,
+        metadata=metadata,
+        relative_logits=good_rel,
+        gate=query,
+        sink=good_sink,
+        gated=query,
+        is_window=True,
+        commit_ring=True,
+        window=1024,
+        softmax_scale=128 ** -0.5,
+        max_q_per_req=2,
+        session=object(),
+        workspace=object(),
+        name="bad_rel_decode",
+    )
+
+    for bad_rel in (
+        torch.zeros((4, 24, 1024), dtype=torch.float16, device=device),
+        torch.zeros((4, 24, 2048), dtype=torch.bfloat16, device=device)[..., ::2],
+        torch.zeros((), dtype=torch.bfloat16, device=device),
+        torch.zeros((96, 1024), dtype=torch.bfloat16, device=device),
+        torch.zeros((2, 24, 1024), dtype=torch.bfloat16, device=device),
+    ):
+        with pytest.raises(ValueError, match="relative_logits"):
+            decode_ops.PreparedRelativeDecodeAttention(**{**base_kwargs, "relative_logits": bad_rel})
+
+    for bad_sink in (
+        torch.zeros((4, 24), dtype=torch.float32, device=device),
+        torch.zeros((4, 48), dtype=torch.bfloat16, device=device)[:, ::2],
+        torch.zeros((), dtype=torch.bfloat16, device=device),
+        torch.zeros((1, 4, 24), dtype=torch.bfloat16, device=device),
+        torch.zeros((4, 16), dtype=torch.bfloat16, device=device),
+        torch.zeros((2, 24), dtype=torch.bfloat16, device=device),
+    ):
+        with pytest.raises(ValueError, match="sink"):
+            decode_ops.PreparedRelativeDecodeAttention(**{**base_kwargs, "sink": bad_sink})
+
 
 def test_persistent_zero_buffer_deduplicates_in_examples():
     from hyperflare_recipes.components.native_operator import persistent_scalar_i32, persistent_zero_buffer
@@ -617,14 +728,27 @@ def test_relative_decode_staging_placeholders_are_distinct_temporaries(
         query,
         new_key=new_k,
         new_value=new_v,
-        page_table=page_table,
-        state_rows=state_rows,
+        page_table=None if is_window else page_table,
+        state_rows=state_rows if is_window else None,
         starts=metadata.starts,
         cu_seqlens_q=cu_seqlens_q,
         relative_logits=relative_logits,
         gate=gate,
         sink=sink,
     )
+    with pytest.raises(ValueError, match="page_table" if is_window else "state_rows"):
+        op(
+            query,
+            new_key=new_k,
+            new_value=new_v,
+            page_table=page_table,
+            state_rows=state_rows,
+            starts=metadata.starts,
+            cu_seqlens_q=cu_seqlens_q,
+            relative_logits=relative_logits,
+            gate=gate,
+            sink=sink,
+        )
     assert len(executed_calls) == 1
     call_sk, call_sv = executed_calls[0][5], executed_calls[0][6]
     assert call_sk is not call_sv

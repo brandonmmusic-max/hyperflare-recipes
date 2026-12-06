@@ -116,14 +116,25 @@ def supports_relative_prefill(
     ):
         return False
     if relative_logits is not None:
-        if relative_logits.dtype != torch.bfloat16 or relative_logits.stride(-1) != 1:
+        if (
+            relative_logits.ndim != 3
+            or relative_logits.dtype != torch.bfloat16
+            or relative_logits.stride(-1) != 1
+            or tuple(relative_logits.shape[:2]) != tuple(query.shape[:2])
+        ):
             return False
         extent = int(relative_logits.shape[2])
     elif rel_extent is not None and rel_extent > 0:
         extent = int(rel_extent)
     else:
         return False
-    if sink is not None and (sink.dtype != torch.bfloat16 or sink.stride(-1) != 1):
+    if sink is not None and (
+        sink.ndim not in (1, 2)
+        or sink.dtype != torch.bfloat16
+        or sink.stride(-1) != 1
+        or int(sink.shape[-1]) != int(query.shape[1])
+        or (sink.ndim == 2 and int(sink.shape[0]) not in (1, int(query.shape[0])))
+    ):
         return False
     head_dim = int(query.shape[2])
     is_window = window > 0

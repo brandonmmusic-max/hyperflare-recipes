@@ -298,10 +298,16 @@ def splitk_router_eligible(source, weight, bias, top_k) -> bool:
     """Whether SM120 split-K router projection and fused top-8 routing supports this layer."""
     if not is_sm120(source.device) or not _has_splitk_router_kernel():
         return False
+    if source.ndim != 2 or weight.ndim != 2 or bias.ndim != 1:
+        return False
     tokens, hidden = source.shape
     experts = weight.shape[0]
     return (
-        top_k == 8
+        weight.device == source.device
+        and bias.device == source.device
+        and weight.shape[1] == hidden
+        and bias.numel() == experts
+        and top_k == 8
         and 1 <= tokens <= 8
         and 16 <= experts <= 1024
         and experts % 16 == 0
@@ -334,8 +340,36 @@ class PreparedInkling2SplitKRouter:
         num_valid_tokens=None,
         examples=None,
     ):
+        if source.ndim != 2:
+            raise ValueError("split-K router source must be 2-D [tokens, hidden]")
         tokens, hidden = source.shape
+        if not 1 <= tokens <= 8:
+            raise ValueError(f"split-K router requires 1 <= tokens <= 8, got {tokens}")
+        if weight.ndim != 2:
+            raise ValueError("split-K router weight must be 2-D [experts, hidden]")
         experts = weight.shape[0]
+        if tuple(weight.shape) != (experts, hidden):
+            raise ValueError(
+                f"split-K router weight must have shape ({experts}, {hidden}), got {tuple(weight.shape)}"
+            )
+        if bias.ndim != 1 or bias.numel() != experts:
+            raise ValueError(
+                f"split-K router bias must be 1-D with {experts} elements, got shape {tuple(bias.shape)}"
+            )
+        if weight.device != source.device or bias.device != source.device:
+            raise ValueError(
+                f"split-K router weight and bias must reside on {source.device}, "
+                f"got weight={weight.device}, bias={bias.device}"
+            )
+        if source.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16 or bias.dtype != torch.float32:
+            raise ValueError(
+                "split-K router requires BF16 source/weight and FP32 bias, "
+                f"got source={source.dtype}, weight={weight.dtype}, bias={bias.dtype}"
+            )
+        if not (source.is_contiguous() and weight.is_contiguous() and bias.is_contiguous()):
+            raise ValueError("split-K router requires contiguous source, weight, and bias")
+        if source.data_ptr() % 16 != 0 or weight.data_ptr() % 16 != 0:
+            raise ValueError("split-K router requires 16-byte aligned source and weight")
         splits = _splitk_router_splits(hidden)
         if not 16 <= experts <= 1024 or experts % 16 != 0:
             raise ValueError("split-K router requires 16 <= experts <= 1024 divisible by 16")
@@ -346,7 +380,9 @@ class PreparedInkling2SplitKRouter:
             or num_valid_tokens.numel() != 1
             or num_valid_tokens.device != source.device
         ):
-            raise ValueError("split-K router num_valid_tokens must be a 1-element int32 CUDA tensor")
+            raise ValueError(
+                f"split-K router num_valid_tokens must be a 1-element int32 tensor on {source.device}"
+            )
         for tensor in (weight, bias):
             record_numeric_tensor(tensor)
         self.weight = weight
@@ -444,13 +480,26 @@ class PreparedInkling2SplitKRouter:
                 f"[{self.tokens}, {self.hidden}] on {self.device}"
             )
 
+    def _validate_runtime_valid_tokens(self, num_valid_tokens: torch.Tensor) -> None:
+        if (
+            num_valid_tokens.dtype != torch.int32
+            or num_valid_tokens.numel() != 1
+            or num_valid_tokens.device != self.device
+        ):
+            raise ValueError(
+                f"split-K router num_valid_tokens must be a 1-element int32 tensor on {self.device}"
+            )
+
     def __call__(self, source, *, num_valid_tokens=None):
-        if not torch.compiler.is_compiling() and get_proxy_mode() is None:
+        eager = not torch.compiler.is_compiling() and get_proxy_mode() is None
+        if eager:
             self._validate_runtime_source(source)
         if self.has_valid_tokens and num_valid_tokens is None:
             raise ValueError("functional split-K router requires num_valid_tokens")
         if not self.has_valid_tokens and num_valid_tokens is not None:
             raise ValueError("split-K router was prepared without num_valid_tokens")
+        if eager and num_valid_tokens is not None:
+            self._validate_runtime_valid_tokens(num_valid_tokens)
         valid_arg = self.dummy_valid_tokens if num_valid_tokens is None else num_valid_tokens
         partials = torch.empty((self.splits, self.tokens, self.experts), dtype=torch.float32, device=source.device)
         ids = torch.empty((self.tokens, 8), dtype=torch.int32, device=source.device)

@@ -111,7 +111,9 @@ def supports_relative_decode(
     max_q_per_req: int,
     new_key=None,
     new_value=None,
+    relative_logits=None,
     gate=None,
+    sink=None,
     gated=None,
 ) -> bool:
     """Whether SM120 TMA direct relative decode/verify attention supports this layer."""
@@ -136,7 +138,23 @@ def supports_relative_decode(
         return False
     if new_value is not None and (new_value.dtype != torch.bfloat16 or not operand_aligned(new_value, 16)):
         return False
+    if relative_logits is not None and (
+        relative_logits.ndim != 3
+        or relative_logits.dtype != torch.bfloat16
+        or relative_logits.stride(-1) != 1
+        or tuple(relative_logits.shape[:2]) != tuple(query.shape[:2])
+        or int(relative_logits.shape[2]) != int(rel_extent)
+    ):
+        return False
     if gate is not None and (gate.dtype != torch.bfloat16 or not operand_aligned(gate, 8)):
+        return False
+    if sink is not None and (
+        sink.ndim not in (1, 2)
+        or sink.dtype != torch.bfloat16
+        or sink.stride(-1) != 1
+        or int(sink.shape[-1]) != int(query.shape[1])
+        or (sink.ndim == 2 and int(sink.shape[0]) not in (1, int(query.shape[0])))
+    ):
         return False
     if gated is not None and (gated.dtype != torch.bfloat16 or not operand_aligned(gated, 8)):
         return False
@@ -183,6 +201,29 @@ class PreparedRelativeDecodeAttention:
         name: str,
         examples=None,
     ):
+        if (
+            relative_logits.ndim != 3
+            or relative_logits.dtype != torch.bfloat16
+            or relative_logits.stride(-1) != 1
+            or tuple(relative_logits.shape[:2]) != tuple(query.shape[:2])
+        ):
+            raise ValueError(
+                "relative decode attention requires unit-stride 3-D BF16 relative_logits "
+                f"matching query leading shape {tuple(query.shape[:2])}"
+            )
+        if (
+            sink.ndim not in (1, 2)
+            or sink.dtype != torch.bfloat16
+            or sink.stride(-1) != 1
+            or int(sink.shape[-1]) != int(query.shape[1])
+            or (sink.ndim == 2 and int(sink.shape[0]) not in (1, int(query.shape[0])))
+        ):
+            raise ValueError(
+                "relative decode attention requires unit-stride 1-D or 2-D BF16 sink "
+                f"with shape ({int(query.shape[1])},), (1, {int(query.shape[1])}), "
+                f"or ({int(query.shape[0])}, {int(query.shape[1])})"
+            )
+
         from b12x.attention import relative_decode
 
         device = query.device
@@ -331,6 +372,10 @@ class PreparedRelativeDecodeAttention:
         else:
             sk = torch.empty((1, 1, self.kv_heads, self.head_dim), dtype=torch.uint8, device=query.device)
             sv = torch.empty((1, 1, self.kv_heads, self.head_dim), dtype=torch.uint8, device=query.device)
+        if self.is_window and page_table is not None:
+            raise ValueError("window relative decode attention does not accept page_table")
+        if not self.is_window and state_rows is not None:
+            raise ValueError("non-window relative decode attention does not accept state_rows")
         pt = self.dummy_pt if self.is_window else page_table
         sr = state_rows if self.is_window else self.dummy_sr
         sink_2d = sink.view(-1, int(query.shape[1])) if sink.ndim == 1 else sink

@@ -426,6 +426,13 @@ class PreparedAttention(torch.nn.Module):
             requests = metadata.lengths.numel()
             extent = weights.relative_projection.shape[1]
             gate_ex = projection[:, channels:2 * channels].view(tokens, self.heads, self.dim)
+            sink_ex = None
+            sink_offset = 0
+            for col_name, col_width in self.columns.streams[0]:
+                if col_name == "sink":
+                    sink_ex = projection[:, sink_offset:sink_offset + col_width]
+                    break
+                sink_offset += col_width
             if mode in ("decode", "verify"):
                 decode_max_q = metadata.max_query_tokens
                 decode_key_cache = _ring_4d(cache.key_rings, self.ring, self.kv_heads, self.dim) if self.local else cache.key
@@ -445,6 +452,7 @@ class PreparedAttention(torch.nn.Module):
                         new_key=key,
                         new_value=value,
                         gate=gate_ex,
+                        sink=sink_ex,
                         gated=output,
                     )
                 ):
@@ -499,6 +507,7 @@ class PreparedAttention(torch.nn.Module):
                     key_cache=None if self.local else cache.key,
                     value_cache=None if self.local else cache.value,
                     gate=gate_ex,
+                    sink=sink_ex,
                     gated=output,
                     window=prefill_window,
                     rel_extent=extent,
