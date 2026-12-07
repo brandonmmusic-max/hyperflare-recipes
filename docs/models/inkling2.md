@@ -81,7 +81,7 @@ context, vision support, and bundled DSpark drafting (7 drafts default).
   GB10 (SM121); `tml-d24-varloop-research` is untested on GB10. On RTX PRO 6000
   Blackwell Max-Q Workstation Edition (SM120), the 4D-TMA relative-attention,
   vectorized residual-mix, and split-K router paths backed by FlashInfer
-  `20081509` (pinned in `uv.lock`) are active on locked `uv.lock` installs, pass
+  `1a4ac8ba` (pinned in `uv.lock`) are active on locked `uv.lock` installs, pass
   unit parity checks in `tests/recipes/test_inkling2_sm120_cuda.py`, and are not
   yet qualified end to end through locked-install `ignition export` and
   `flare run` with `tests/server/test_inkling2_mini.py`. Without those SM120

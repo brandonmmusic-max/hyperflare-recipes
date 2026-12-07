@@ -277,8 +277,14 @@ class PreparedRelativeDecodeAttention:
                     else self.dummy_sr
                 )
                 b_starts = torch.full((batch,), min(page_or_window, 128), dtype=torch.int64, device=device)
-                per = max(1, min(self.max_q_per_req, int(query.shape[0]) // batch))
-                b_cu = torch.arange(0, (batch + 1) * per, per, dtype=torch.int32, device=device)
+                total_q = int(query.shape[0])
+                active = min(batch, total_q)
+                per = max(1, min(self.max_q_per_req, total_q // max(1, active)))
+                b_cu = torch.zeros((batch + 1,), dtype=torch.int32, device=device)
+                if active > 0:
+                    b_cu[1 : active + 1] = torch.arange(1, active + 1, dtype=torch.int32, device=device) * per
+                    if active < batch:
+                        b_cu[active + 1 :] = active * per
                 b_bias = torch.zeros_like(relative_logits)
                 b_gate = torch.zeros_like(gate)
                 b_sink = torch.zeros_like(sink_2d)

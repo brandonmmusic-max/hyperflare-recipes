@@ -235,8 +235,10 @@ class PreparedResidualMix:
             and source.dtype == torch.bfloat16
             and source.is_contiguous()
             and source.data_ptr() % 16 == 0
+            and self.queries.device == source.device
             and self.queries.is_contiguous()
             and self.queries.data_ptr() % 16 == 0
+            and all(n.device == source.device for n in self.norms)
         ):
             self._vec_mix = PreparedVecResidualMix(
                 source, self.queries, self.norms, sources=self.sources, eps=self.eps,
