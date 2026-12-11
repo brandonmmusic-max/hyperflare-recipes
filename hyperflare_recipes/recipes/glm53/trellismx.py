@@ -869,8 +869,10 @@ def load_trellis_experts(release: TrellisMxRelease, *, layer: int, rank: int, wo
     # The P8 kernels execute on CUDA only; loading onto the CPU validates the release and
     # its sidecars without executing experts, so it has no runtime to attach.
     if torch.device(device).type == "cuda":
-        prepared = attach_p8_runtime(prepared, release, entry, metadata, payload, layer=layer, rank=rank,
+        attached = attach_p8_runtime(prepared, release, entry, metadata, payload, layer=layer, rank=rank,
                                      world_size=world_size, local_intermediate_size=local, device=device)
+        del prepared, payload
+        return attached
     return prepared
 
 
@@ -924,6 +926,232 @@ def attach_p8(prepared, runtime):
     return attach_trellismx_p8_runtime(prepared, runtime, backend=in_tree_p8_backend())
 
 
+_P8_RUNTIME_PERSISTENT_ATTRS = (
+    "scale_component_packed",
+    "ones",
+    "expert_rate",
+    "w13_expert_base",
+    "w2_expert_base",
+    "w13_expert_base_upload",
+    "sentinel",
+    "zero_lut",
+    "zero_rotation",
+)
+
+
+def _tensor_storage_key(tensor):
+    return (
+        tensor.untyped_storage().data_ptr(),
+        tensor.storage_offset(),
+        tuple(tensor.shape),
+        tuple(tensor.stride()),
+        tensor.dtype,
+        tensor.device,
+    )
+
+
+def _view_persisted_storage(base, tensor):
+    """Return a view of ``base`` matching ``tensor``'s byte offset, dtype, and shape when exact."""
+    import torch
+
+    if not tensor.is_contiguous():
+        return None
+    byte_offset = tensor.storage_offset() * tensor.element_size()
+    byte_end = byte_offset + tensor.nbytes
+    if byte_offset < 0 or byte_end > base.nbytes:
+        return None
+    return base.view(torch.uint8).reshape(-1)[byte_offset:byte_end].view(tensor.dtype).reshape(tensor.shape)
+
+
+def _persist_p8_runtime(runtime, *, device) -> dict[int, "torch.Tensor"]:
+    """Copy retained P8 runtime tensors into persistent CoreStorage and record numeric metadata.
+
+    When ModelWeights.load runs inside strict CoreStorage.transient(), P8NativeTPMoE allocates
+    its streams, repacked scales, lookup tables, and constants in the transient pool. Copying
+    them through persistent_copy before attachment leaves zero runtime allocations pinned in
+    the transient pool on scope exit while preserving aliased storage identities.
+
+    Returns a mapping from replaced full-storage ``data_ptr()`` values to their persisted
+    backing tensors so ``_persist_prepared_experts`` can rebind in-place bundle views
+    (``w13``, ``w2``, ``w13_scale``, ``w2_scale``) onto the same persistent storage without
+    duplication or breaking b12x's ``_same_extent`` check.
+    """
+    import dataclasses
+    import torch
+
+    from ignition.preparation.persistent import active_core_storage, persistent_copy
+    from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+    device_type = torch.device(device).type
+    persist = active_core_storage() is not None
+    moved: dict[tuple, torch.Tensor] = {}
+    storage_map: dict[int, torch.Tensor] = {}
+
+    def _move(tensor):
+        if not persist or not isinstance(tensor, torch.Tensor) or tensor.device.type != device_type:
+            return tensor
+        key = _tensor_storage_key(tensor)
+        copied = moved.get(key)
+        if copied is None:
+            old_storage = tensor.untyped_storage()
+            base = storage_map.get(old_storage.data_ptr())
+            if base is not None:
+                copied = _view_persisted_storage(base, tensor)
+            if copied is None:
+                copied = persistent_copy(tensor)
+                if (
+                    tensor.storage_offset() == 0
+                    and tensor.is_contiguous()
+                    and tensor.nbytes == old_storage.nbytes()
+                ):
+                    storage_map[old_storage.data_ptr()] = copied
+            moved[key] = copied
+        return copied
+
+    streams_moved = False
+    for attr in ("w13_stream", "w2_stream"):
+        tensor = getattr(runtime, attr, None)
+        if isinstance(tensor, torch.Tensor):
+            moved_tensor = _move(tensor)
+            if moved_tensor is not tensor:
+                setattr(runtime, attr, moved_tensor)
+                streams_moved = True
+            record_numeric_tensor(moved_tensor)
+    if streams_moved and hasattr(runtime, "_build_dummy_descriptors"):
+        runtime.w13_dummy, runtime.w2_dummy = runtime._build_dummy_descriptors(
+            runtime.w13_stream, runtime.w2_stream
+        )
+
+    has_csf_payload = (
+        getattr(runtime, "w13_csf_payload", None) is not None
+        or getattr(runtime, "w2_csf_payload", None) is not None
+    )
+    if has_csf_payload:
+        for payload_attr, sfb_attr, scale_attr in (
+            ("w13_csf_payload", "w13_sfb", "w13_scale_mx"),
+            ("w2_csf_payload", "w2_sfb", "w2_scale_mx"),
+        ):
+            payload = getattr(runtime, payload_attr, None)
+            if payload is not None:
+                storage = _move(payload.storage)
+                if storage is not payload.storage:
+                    setattr(runtime, payload_attr, dataclasses.replace(payload, storage=storage))
+                    sfb = storage.view(torch.int32).reshape(-1)
+                    setattr(runtime, sfb_attr, sfb)
+                    setattr(runtime, scale_attr, sfb)
+                sfb = getattr(runtime, sfb_attr, None)
+                if isinstance(sfb, torch.Tensor):
+                    record_numeric_tensor(sfb)
+    else:
+        for attr in ("w13_sfb", "w2_sfb", "w13_scale_mx", "w2_scale_mx"):
+            tensor = getattr(runtime, attr, None)
+            if isinstance(tensor, torch.Tensor):
+                moved_tensor = _move(tensor)
+                if moved_tensor is not tensor:
+                    setattr(runtime, attr, moved_tensor)
+                record_numeric_tensor(moved_tensor)
+
+    for attr in _P8_RUNTIME_PERSISTENT_ATTRS:
+        tensor = getattr(runtime, attr, None)
+        if isinstance(tensor, torch.Tensor):
+            moved_tensor = _move(tensor)
+            if moved_tensor is not tensor:
+                setattr(runtime, attr, moved_tensor)
+            record_numeric_tensor(moved_tensor)
+    return storage_map
+
+
+def _adopted_record_tensors(runtime) -> set[str]:
+    """Return record tensor names that attach_trellismx_p8_runtime replaces with runtime storage."""
+    adopted = {"w13_sfb", "w2_sfb"}
+    csf_inline = bool(getattr(runtime, "csf_inline_scales", False))
+    compact_scales = bool(getattr(runtime, "compact_scale_storage", False))
+    per_expert = bool(getattr(runtime, "per_expert_rates", False))
+    external_pool = bool(getattr(runtime, "external_stream_pool", False))
+    if csf_inline or compact_scales:
+        adopted.update(("w13_scale", "w2_scale", "intermediate_rotations"))
+    if per_expert and not external_pool:
+        adopted.update(("w13", "w2"))
+        if not compact_scales:
+            adopted.update(("w13_scale", "w2_scale"))
+    return adopted
+
+
+def _persist_prepared_experts(prepared, runtime, *, device, storage_map: dict[int, "torch.Tensor"] | None = None):
+    """Copy non-adopted PreparedExperts tensors into persistent CoreStorage before P8 attachment.
+
+    Tensors that attach_trellismx_p8_runtime replaces with runtime storage are skipped so they
+    are not duplicated in persistent storage. Bundle tensors that aliased a runtime storage in
+    place are rebound as zero-copy views onto that runtime tensor's persisted storage; every
+    remaining tensor on the record, its boundary container, and prepared._impl is copied before
+    attachment records tensor identities.
+    """
+    import dataclasses
+    import torch
+    from b12x.moe.fused_moe.trellismx_p8 import _record, _with_record
+
+    from ignition.preparation.persistent import active_core_storage, persistent_copy
+    from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+    if active_core_storage() is None:
+        return prepared
+    device_type = torch.device(device).type
+    moved: dict[tuple, torch.Tensor] = {}
+    persisted_storages = {} if storage_map is None else dict(storage_map)
+
+    def _move(tensor):
+        key = _tensor_storage_key(tensor)
+        copied = moved.get(key)
+        if copied is None:
+            old_storage = tensor.untyped_storage()
+            base = persisted_storages.get(old_storage.data_ptr())
+            if base is not None:
+                copied = _view_persisted_storage(base, tensor)
+            if copied is None:
+                copied = persistent_copy(tensor)
+                if (
+                    tensor.storage_offset() == 0
+                    and tensor.is_contiguous()
+                    and tensor.nbytes == old_storage.nbytes()
+                ):
+                    persisted_storages[old_storage.data_ptr()] = copied
+            record_numeric_tensor(copied)
+            moved[key] = copied
+        return copied
+
+    adopted = _adopted_record_tensors(runtime)
+    record = _record(prepared)
+    rec_updates = {}
+    for field in dataclasses.fields(record):
+        if field.name in adopted:
+            continue
+        value = getattr(record, field.name)
+        if field.name == "boundary" and value is not None and dataclasses.is_dataclass(value):
+            boundary_updates = {}
+            for bfield in dataclasses.fields(value):
+                bval = getattr(value, bfield.name)
+                if isinstance(bval, torch.Tensor) and bval.device.type == device_type:
+                    boundary_updates[bfield.name] = _move(bval)
+            if boundary_updates:
+                rec_updates["boundary"] = dataclasses.replace(value, **boundary_updates)
+        elif isinstance(value, torch.Tensor) and value.device.type == device_type:
+            rec_updates[field.name] = _move(value)
+    if rec_updates:
+        prepared = _with_record(prepared, dataclasses.replace(record, **rec_updates))
+
+    impl = prepared._impl
+    impl_updates = {}
+    for field in dataclasses.fields(impl):
+        if field.name in ("w1_fp4", "w2_fp4", "w1_blockscale", "w2_blockscale", "representation"):
+            continue
+        value = getattr(impl, field.name)
+        if isinstance(value, torch.Tensor) and value.device.type == device_type:
+            impl_updates[field.name] = _move(value)
+    if impl_updates:
+        prepared = dataclasses.replace(prepared, _impl=dataclasses.replace(impl, **impl_updates))
+    return prepared
+
+
 def attach_p8_runtime(prepared, release: TrellisMxRelease, entry: TrellisMxSidecar, metadata: dict[str, str],
                       payload: dict[str, "torch.Tensor"], *, layer: int, rank: int, world_size: int,
                       local_intermediate_size: int, device):
@@ -939,22 +1167,11 @@ def attach_p8_runtime(prepared, release: TrellisMxRelease, entry: TrellisMxSidec
     """
     import torch
 
-    from ignition.preparation.tensor_metadata import record_numeric_tensor
-
     device = torch.device(device)
     runtime = p8_runtime(release, entry, metadata, payload, layer=layer, rank=rank, world_size=world_size,
                          local_intermediate_size=local_intermediate_size, device=device)
-    # Record every persistent device tensor held by the P8 runtime (including per-expert
-    # rate/offset lookup tables and sentinels) so core export classifies them as numeric data.
-    for attr in (
-        "w13_stream", "w2_stream", "w13_scale_mx", "w2_scale_mx",
-        "w13_sfb", "w2_sfb", "scale_component_packed", "ones",
-        "expert_rate", "w13_expert_base", "w2_expert_base", "w13_expert_base_upload",
-        "sentinel", "zero_lut", "zero_rotation",
-    ):
-        tensor = getattr(runtime, attr, None)
-        if tensor is not None:
-            record_numeric_tensor(tensor)
+    storage_map = _persist_p8_runtime(runtime, device=device)
+    prepared = _persist_prepared_experts(prepared, runtime, device=device, storage_map=storage_map)
     return attach_p8(prepared, runtime)
 
 
