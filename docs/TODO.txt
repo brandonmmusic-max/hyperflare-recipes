@@ -1195,3 +1195,19 @@
     full 40-layer DS41 TrellisMX checkpoint files and discrete SM120/SM103
     hardware were unavailable on the test host. Close once a full exported core
     passes end-to-end serving parity on SM121 and discrete SM120/SM103.
+
+[ ] Qualify remaining SM120 fused non-lagged mHC AllReduce cells for GLM-5.3
+    (`PreparedFusedNonLaggedMhcAllReduce` in
+    `hyperflare_recipes/components/mhc_overlap.py` and
+    `hyperflare_recipes/recipes/glm53/{decoder,stack}.py`): live
+    `--autotune-effort default` `ConcurrentSharedExpert` schedule-tuning races
+    with deferred `combine_output=False`, `glm-5.3-flash-nvfp4`, TP2 with MTP
+    speculation enabled (active under
+    `NONLAGGED_AR_MHC_TOKEN_BOUNDS[2] = (1, 64)`), and combinations with
+    `--steering-sidecar` (`pre_o_proj` fused and `post_o_proj` standalone).
+    Single-host SM120 `glm-5.3-flash` TP4 (`--mtp-draft-tokens 0` and default
+    5-draft MTP) and TP2 (`--no-mtp --max-concurrency 8`) exported-core
+    serving (`--autotune-effort off`) alongside default-on `DecodeGates` and
+    `ConcurrentSharedExpert` default overlap are qualified; SM103 and SM121
+    remain on the standalone path. Close once SM120 `ignition export` and live
+    `flare run` serving verify parity across these remaining cells.

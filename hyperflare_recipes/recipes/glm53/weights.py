@@ -175,10 +175,17 @@ class ModelWeights:
         )
 
 
-def _validate_layer_types(layer_types):
-    if (not isinstance(layer_types, (list, tuple)) or len(layer_types) != 45
-            or any(kind not in ("linear_attention", "indexed_attention") for kind in layer_types)):
-        raise ValueError("GLM layer_types requires 45 entries of linear_attention or indexed_attention")
+def _validate_layer_types(
+    layer_types, *, allowed=("linear_attention", "indexed_attention")
+):
+    if (
+        not isinstance(layer_types, (list, tuple))
+        or len(layer_types) != 45
+        or any(kind not in allowed for kind in layer_types)
+    ):
+        raise ValueError(
+            "GLM layer_types requires 45 entries of linear_attention or indexed_attention"
+        )
 
 
 class GlmWeightLoader(DirectWeightLoader):
@@ -205,7 +212,14 @@ class GlmWeightLoader(DirectWeightLoader):
             raise ValueError("GLM weights require Glm5NextForConditionalGeneration")
         raw_text = config.get("text_config")
         if isinstance(raw_text, dict) and "layer_types" in raw_text:
-            _validate_layer_types(raw_text["layer_types"])
+            _validate_layer_types(
+                raw_text["layer_types"],
+                allowed=(
+                    "linear_attention",
+                    "indexed_attention",
+                    "deepseek_sparse_attention",
+                ),
+            )
         from transformers.models.glm5_next.configuration_glm5_next import Glm5NextConfig
 
         text = Glm5NextConfig.from_dict(config).text_config.to_dict()

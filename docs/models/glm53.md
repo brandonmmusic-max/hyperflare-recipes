@@ -139,3 +139,44 @@ the short side and the first untimed long candidate above 256, starting with
   peer pull). Checkpoint-gated `PreparedGlmMLA` TP4 model-path replay and full
   exported-core prefill replay, along with TP2, PCIe switches, SM121, and
   pre-race core compatibility, remain open in [docs/TODO.txt](../TODO.txt).
+
+## Fused TP AllReduce and non-lagged mHC deferral
+
+In serial non-pipelined decode on single-host PCIe tensor-parallel hosts,
+`PreparedGlmLayer` and `PreparedDecoder` fuse the single-channel PCIe Lamport
+AllReduce with the downstream non-lagged manifold-constrained hyper-connection
+(`PreparedFusedNonLaggedMhcAllReduce` in
+`hyperflare_recipes/components/mhc_overlap.py`) and defer each layer's FFN
+AllReduce (including MoE `(routed, shared)` addend pairs) into the following
+layer's attention hyper-connection via `link_fused_nonlagged_mhc_layers`.
+Deferred interior layers omit unused standalone `mlp_reduce` allocations and
+align `PreparedGlmMoe` shared-expert schedule tuning with
+`combine_output=False`, while the final layer retains standalone `mlp_reduce`.
+
+- **Activation bounds (`NONLAGGED_AR_MHC_TOKEN_BOUNDS`):** Active on SM120
+  single-host PCIe topologies for `TP2` (`1..64` tokens per graph) and `TP4`
+  (`1..4` tokens per graph) when `b12x.norm.mhc` exposes the non-lagged fused
+  AllReduce symbols (`hidden % 32 == 0`, positive `sinkhorn_iters`, BF16
+  activations, non-RoCE runtime). Layers with `post_o_proj` attention steering
+  remain on standalone `PreparedAllReduce`, `steer_attention`, and
+  `PreparedMHC` so steering reads the reduced attention output (while
+  `pre_o_proj` steering subtracts per-rank contributions inside attention
+  before reduction and stays eligible for `mlp_fused_mhc`). Outside active
+  bounds (including prefill, `TP4` graphs with more than 4 rows such as `1x6`
+  5-draft verification, pipelined/row-sharded execution, `TP1`, cross-host
+  RoCE, SM103, and SM121), execution remains on standalone `PreparedAllReduce`
+  plus `PreparedMHC`.
+- **Qualification:** Qualified on single-host SM120 RTX PRO 6000 Blackwell
+  hosts serving `glm-5.3-flash` (`nvidia/GLM-5.3-Flash-FP4-Local`) across both
+  TP4 (`--include-no-mtp --max-concurrency 8 --autotune-effort off`, served at
+  decode concurrencies 1, 2, and 4 with `--mtp-draft-tokens 0` and with default
+  5-draft MTP) and TP2 (`--no-mtp --max-concurrency 8 --autotune-effort off`,
+  decode concurrencies 1, 2, 4, and 8) via `ignition export` and `flare run`
+  alongside default-on `DecodeGates` KDA decode gate fusion and
+  `ConcurrentSharedExpert` default overlap, passing multi-turn recall and
+  tool-call checks with zero server errors. Live `--autotune-effort default`
+  `ConcurrentSharedExpert` schedule-tuning races with deferred
+  `combine_output=False`, `glm-5.3-flash-nvfp4`, TP2 with MTP speculation
+  enabled, and combinations with `--steering-sidecar` remain open in
+  [docs/TODO.txt](../TODO.txt). SM103 and SM121 stay on the standalone path
+  (`unsupported` for fused non-lagged mHC).
