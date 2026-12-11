@@ -298,6 +298,13 @@ class PreparedRingWindow:
                 cap = self.staged_pages * PAGE_TOKENS
                 self._stage_shape = (self._requests * self.staged_pages, PAGE_TOKENS, self.kv_heads, self.dim)
             else:
+                if (capacity <= 0
+                        or staged_key.shape != (self._requests, capacity, self.kv_heads, self.dim)
+                        or staged_value.shape != staged_key.shape):
+                    raise ValueError(
+                        "custom-capacity ring staging requires staged_key and staged_value matching "
+                        "(requests, capacity, kv_heads, dim)"
+                    )
                 cap = capacity
                 self._stage_shape = tuple(staged_key.shape)
             self._stage_opts = dict(
