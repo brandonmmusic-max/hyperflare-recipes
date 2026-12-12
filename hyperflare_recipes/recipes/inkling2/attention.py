@@ -469,7 +469,6 @@ class PreparedAttention(torch.nn.Module):
                         rel_src, weights.relative_rows, rel_ex.view(tokens * self.heads, extent),
                         session=session, name=f"{name}.relative",
                     ).functional(session=session)
-                    sink_bf16_ex = example("inkling.attention.sink_bf16", (tokens, self.heads), torch.bfloat16)
                     self.use_sm120_decode = True
                     self.gate = None
                     if self.local and mode == "verify":
@@ -488,7 +487,7 @@ class PreparedAttention(torch.nn.Module):
                         metadata=metadata,
                         relative_logits=rel_ex,
                         gate=gate_ex,
-                        sink=sink_bf16_ex,
+                        sink=sink_ex,
                         gated=output,
                         is_window=self.local,
                         commit_ring=(self.local and mode == "decode"),
@@ -522,7 +521,6 @@ class PreparedAttention(torch.nn.Module):
                     staged_cap=staged_cap if self.local else None,
                 ):
                     rel_ex = example("inkling.attention.relative_bias", (tokens, self.heads, extent))
-                    sink_bf16_ex = example("inkling.attention.sink_bf16", (tokens, self.heads), torch.bfloat16)
                     if self.local:
                         prefill_key_cache = example(
                             "inkling.attention.sm120_staged_key",
@@ -565,7 +563,7 @@ class PreparedAttention(torch.nn.Module):
                         lengths=lengths,
                         relative_logits=rel_ex,
                         gate=gate_ex,
-                        sink=sink_bf16_ex,
+                        sink=sink_ex,
                         gated=output,
                         window=prefill_window,
                         softmax_scale=self.dim ** -0.5,

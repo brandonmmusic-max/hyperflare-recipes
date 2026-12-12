@@ -18,7 +18,7 @@ from hyperflare_recipes.components import (
     inkling2_router_ops as router_ops,
     inkling2_vec_residual as vec_res_ops,
 )
-from hyperflare_recipes.components.native_operator import is_sm120
+from hyperflare_recipes.components.native_operator import is_sm120, load_b12x_symbol
 
 
 # ---------------------------------------------------------------------------
@@ -68,15 +68,18 @@ def test_sm120_capability_gating_rejects_non_sm120(monkeypatch):
     w = FakeTensor((128, 2304), torch.bfloat16, stride=(2304, 1))
     b = FakeTensor((128,), torch.float32, stride=(1,))
     assert not router_ops.splitk_router_eligible(src, w, b, top_k=8)
-    assert not vec_res_ops.supports_vec_residual_mix(4, 2304, 4, torch.device("cuda:0"))
+    assert not vec_res_ops.supports_vec_residual_mix(4, 2304, 2, torch.device("cuda:0"))
 
 
 def test_sm120_missing_b12x_symbol_falls_back_cleanly(monkeypatch):
+    assert load_b12x_symbol("b12x.nonexistent_sm120_module") is None
+    assert load_b12x_symbol("b12x.preparation", "NonExistentSm120Symbol") is None
+
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _index=None: (12, 0))
-    monkeypatch.setattr(decode_ops, "_relative_decode_module", lambda: None)
-    monkeypatch.setattr(prefill_ops, "_relative_prefill_module", lambda: None)
-    monkeypatch.setattr(router_ops, "_has_splitk_router_kernel", lambda: False)
-    monkeypatch.setattr(vec_res_ops, "_has_vec_residual_kernel", lambda: False)
+    monkeypatch.setattr(decode_ops, "load_b12x_symbol", lambda *_a: None)
+    monkeypatch.setattr(prefill_ops, "load_b12x_symbol", lambda *_a: None)
+    monkeypatch.setattr(router_ops, "load_b12x_symbol", lambda *_a: None)
+    monkeypatch.setattr(vec_res_ops, "load_b12x_symbol", lambda *_a: None)
 
     fake = SimpleNamespace(
         device=torch.device("cuda:0"),
@@ -98,7 +101,7 @@ def test_sm120_missing_b12x_symbol_falls_back_cleanly(monkeypatch):
         gate=fake, sink=fake, gated=fake, window=-1,
     )
     assert not router_ops.splitk_router_eligible(fake, fake, fake, top_k=8)
-    assert not vec_res_ops.supports_vec_residual_mix(4, 2304, 4, torch.device("cuda:0"))
+    assert not vec_res_ops.supports_vec_residual_mix(4, 2304, 2, torch.device("cuda:0"))
 
 
 def _make_router_fake(shape, dtype, *, ptr=256, contiguous=True, device=None):
@@ -118,7 +121,7 @@ def _make_router_fake(shape, dtype, *, ptr=256, contiguous=True, device=None):
 
 def test_splitk_router_rejects_zero_and_single_split_hidden(monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _index=None: (12, 0))
-    monkeypatch.setattr(router_ops, "_has_splitk_router_kernel", lambda: True)
+    monkeypatch.setattr(router_ops, "load_b12x_symbol", lambda *_a: object())
 
     assert router_ops._splitk_router_splits(0) == 0
     assert router_ops._splitk_router_splits(64) == 1
@@ -138,7 +141,7 @@ def test_splitk_router_rejects_zero_and_single_split_hidden(monkeypatch):
 
 def test_splitk_router_rejects_invalid_experts(monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _index=None: (12, 0))
-    monkeypatch.setattr(router_ops, "_has_splitk_router_kernel", lambda: True)
+    monkeypatch.setattr(router_ops, "load_b12x_symbol", lambda *_a: object())
 
     hidden = 256
     src = _make_router_fake((4, hidden), torch.bfloat16)
@@ -159,7 +162,7 @@ def test_splitk_router_rejects_invalid_experts(monkeypatch):
 
 def test_splitk_router_rejects_geometry_mismatches(monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _index=None: (12, 0))
-    monkeypatch.setattr(router_ops, "_has_splitk_router_kernel", lambda: True)
+    monkeypatch.setattr(router_ops, "load_b12x_symbol", lambda *_a: object())
 
     good_src = _make_router_fake((4, 256), torch.bfloat16)
     good_weight = _make_router_fake((128, 256), torch.bfloat16)
@@ -266,11 +269,21 @@ def test_splitk_router_validates_runtime_source():
 
 def test_vec_residual_mix_validates_session_and_alignment(monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _index=None: (12, 0))
-    monkeypatch.setattr(vec_res_ops, "_has_vec_residual_kernel", lambda: True)
+    monkeypatch.setattr(vec_res_ops, "load_b12x_symbol", lambda *_a: object())
+
+    dev = torch.device("cuda:0")
+    assert vec_res_ops.supports_vec_residual_mix(1, 256, 2, dev)
+    assert vec_res_ops.supports_vec_residual_mix(32, 2304, 2, dev)
+    for bad_sources in (0, 1, 3, 4, 8):
+        assert not vec_res_ops.supports_vec_residual_mix(4, 2304, bad_sources, dev)
+    for bad_hidden in (0, 128, 2560, 4608):
+        assert not vec_res_ops.supports_vec_residual_mix(4, bad_hidden, 2, dev)
+    for bad_tokens in (0, 33):
+        assert not vec_res_ops.supports_vec_residual_mix(bad_tokens, 2304, 2, dev)
 
     def make_fake(shape, dtype, *, ptr=256, contiguous=True):
         return SimpleNamespace(
-            device=torch.device("cuda:0"),
+            device=dev,
             shape=shape,
             dtype=dtype,
             is_contiguous=lambda: contiguous,
@@ -286,6 +299,17 @@ def test_vec_residual_mix_validates_session_and_alignment(monkeypatch):
     with pytest.raises(ValueError, match="session"):
         vec_res_ops.PreparedVecResidualMix(
             aligned_src, aligned_q, norms, sources=2, eps=1e-6, addend=False, session=None, name="no_session",
+        )
+    with pytest.raises(ValueError, match="sources == 2"):
+        vec_res_ops.PreparedVecResidualMix(
+            aligned_src, aligned_q, norms, sources=3, eps=1e-6, addend=False, session=object(), name="bad_sources",
+        )
+    with pytest.raises(ValueError, match="hidden <= 2304"):
+        vec_res_ops.PreparedVecResidualMix(
+            make_fake((4, 4608), torch.bfloat16, ptr=256),
+            make_fake((1, 4608), torch.float32, ptr=256),
+            (make_fake((4608,), torch.bfloat16, ptr=256),),
+            sources=2, eps=1e-6, addend=False, session=object(), name="bad_hidden",
         )
     with pytest.raises(ValueError, match="16-byte aligned"):
         vec_res_ops.PreparedVecResidualMix(
@@ -353,15 +377,15 @@ def test_supports_relative_prefill_precheck_without_examples(monkeypatch):
             calls.append(kwargs)
             return True
 
-    monkeypatch.setattr(prefill_ops, "_relative_prefill_module", lambda: FakePrefillMod)
+    monkeypatch.setattr(prefill_ops, "load_b12x_symbol", lambda *_a: FakePrefillMod)
 
     class FakeTensor:
-        def __init__(self, shape, dtype, stride, ptr=256):
+        def __init__(self, shape, dtype, stride, ptr=256, device=None):
             self.shape = shape
             self.dtype = dtype
             self._stride = stride
             self._ptr = ptr
-            self.device = torch.device("cuda:0")
+            self.device = torch.device("cuda:0") if device is None else device
             self.ndim = len(shape)
 
         def stride(self, dim=None):
@@ -374,6 +398,7 @@ def test_supports_relative_prefill_precheck_without_examples(monkeypatch):
             return 2 if self.dtype == torch.bfloat16 else 1
 
     q = FakeTensor((128, 24, 128), torch.bfloat16, (24 * 128, 128, 1))
+    kc = FakeTensor((4, 128, 4, 128), torch.float8_e4m3fn, (128 * 4 * 128, 4 * 128, 128, 1))
     assert prefill_ops.supports_relative_prefill(
         query=q, gate=q, gated=q, window=1024, rel_extent=1024, num_kv_heads=4, staged_cap=1152,
     )
@@ -383,6 +408,22 @@ def test_supports_relative_prefill_precheck_without_examples(monkeypatch):
     # Undersized staged_cap must be rejected before touching b12x.
     assert not prefill_ops.supports_relative_prefill(
         query=q, gate=q, gated=q, window=1024, rel_extent=1024, num_kv_heads=4, staged_cap=1088,
+    )
+    assert len(calls) == 1
+    # Cross-device gate, gated, key_cache, and value_cache must be rejected before touching b12x.
+    other_q = FakeTensor((128, 24, 128), torch.bfloat16, (24 * 128, 128, 1), device=torch.device("cuda:1"))
+    other_kc = FakeTensor((4, 128, 4, 128), torch.float8_e4m3fn, (128 * 4 * 128, 4 * 128, 128, 1), device=torch.device("cuda:1"))
+    assert not prefill_ops.supports_relative_prefill(
+        query=q, gate=other_q, gated=q, window=1024, rel_extent=1024, num_kv_heads=4, staged_cap=1152,
+    )
+    assert not prefill_ops.supports_relative_prefill(
+        query=q, gate=q, gated=other_q, window=1024, rel_extent=1024, num_kv_heads=4, staged_cap=1152,
+    )
+    assert not prefill_ops.supports_relative_prefill(
+        query=q, key_cache=other_kc, value_cache=kc, gate=q, gated=q, window=-1, rel_extent=1024,
+    )
+    assert not prefill_ops.supports_relative_prefill(
+        query=q, key_cache=kc, value_cache=other_kc, gate=q, gated=q, window=-1, rel_extent=1024,
     )
     assert len(calls) == 1
 
@@ -397,7 +438,7 @@ def test_supports_relative_decode_rejects_head_dim_mismatch(monkeypatch):
             calls.append(kwargs)
             return True
 
-    monkeypatch.setattr(decode_ops, "_relative_decode_module", lambda: FakeDecodeMod)
+    monkeypatch.setattr(decode_ops, "load_b12x_symbol", lambda *_a: FakeDecodeMod)
 
     class FakeTensor:
         def __init__(self, shape, dtype, stride, ptr=256):
@@ -443,15 +484,15 @@ def test_supports_relative_decode_rejects_non_bf16_operands(monkeypatch):
             calls.append(kwargs)
             return True
 
-    monkeypatch.setattr(decode_ops, "_relative_decode_module", lambda: FakeDecodeMod)
+    monkeypatch.setattr(decode_ops, "load_b12x_symbol", lambda *_a: FakeDecodeMod)
 
     class FakeTensor:
-        def __init__(self, shape, dtype, stride, ptr=256):
+        def __init__(self, shape, dtype, stride, ptr=256, device=None):
             self.shape = shape
             self.dtype = dtype
             self._stride = stride
             self._ptr = ptr
-            self.device = torch.device("cuda:0")
+            self.device = torch.device("cuda:0") if device is None else device
             self.ndim = len(shape)
 
         def stride(self, dim=None):
@@ -485,16 +526,26 @@ def test_supports_relative_decode_rejects_non_bf16_operands(monkeypatch):
 
     bad_q = FakeTensor((4, 24, 128), torch.float16, (24 * 128, 128, 1))
     bad_kv = FakeTensor((4, 4, 128), torch.float16, (4 * 128, 128, 1))
+    other_dev = torch.device("cuda:1")
+    other_q = FakeTensor((4, 24, 128), torch.bfloat16, (24 * 128, 128, 1), device=other_dev)
+    other_kv = FakeTensor((4, 4, 128), torch.bfloat16, (4 * 128, 128, 1), device=other_dev)
+    other_kc = FakeTensor((2, 1152, 4, 128), torch.float8_e4m3fn, (1152 * 4 * 128, 4 * 128, 128, 1), device=other_dev)
     for field, bad_tensor in (
         ("query", bad_q),
         ("new_key", bad_kv),
         ("new_value", bad_kv),
         ("gate", bad_q),
         ("gated", bad_q),
+        ("key_cache", other_kc),
+        ("value_cache", other_kc),
+        ("new_key", other_kv),
+        ("new_value", other_kv),
+        ("gate", other_q),
+        ("gated", other_q),
     ):
         kwargs = dict(base_kwargs)
         kwargs[field] = bad_tensor
-        assert not decode_ops.supports_relative_decode(**kwargs), f"expected {field} float16 rejection"
+        assert not decode_ops.supports_relative_decode(**kwargs), f"expected {field} rejection"
     assert len(calls) == 1
 
     good_rel = FakeTensor((4, 24, 1024), torch.bfloat16, (24 * 1024, 1024, 1))
@@ -821,7 +872,7 @@ def test_prepared_residual_mix_skips_triton_output_declarations_for_vec_mix(monk
     monkeypatch.setattr(residual_mod, "supports_vec_residual_mix", lambda *_args: True)
     vec_examples = {}
     vec_op = residual_mod.PreparedResidualMix(
-        source, queries, norms, sources=4, eps=1e-6, session=object(), name="vec_mix", examples=vec_examples,
+        source, queries, norms, sources=2, eps=1e-6, session=object(), name="vec_mix", examples=vec_examples,
     )
     assert isinstance(vec_op._vec_mix, FakeVecMix)
     assert vec_op.fused_compiled is None
@@ -832,12 +883,32 @@ def test_prepared_residual_mix_skips_triton_output_declarations_for_vec_mix(monk
     monkeypatch.setattr(residual_mod, "supports_vec_residual_mix", lambda *_args: False)
     triton_examples = {}
     triton_op = residual_mod.PreparedResidualMix(
-        source, queries, norms, sources=4, eps=1e-6, session=object(), name="triton_mix", examples=triton_examples,
+        source, queries, norms, sources=2, eps=1e-6, session=object(), name="triton_mix", examples=triton_examples,
     )
     assert triton_op._vec_mix is None
     assert triton_op.fused_compiled == "compiled_triton"
     triton_roles = {key[0] for key in triton_examples if isinstance(key, tuple) and key}
     assert {"inkling.residual.output0", "inkling.residual.output1", "inkling.residual.output2"} <= triton_roles
+
+    # Real supports_vec_residual_mix selects vec mix only for sources == 2 and hidden <= 2304.
+    monkeypatch.setattr(residual_mod, "supports_vec_residual_mix", vec_res_ops.supports_vec_residual_mix)
+    monkeypatch.setattr(vec_res_ops, "is_sm120", lambda _device: True)
+    monkeypatch.setattr(vec_res_ops, "load_b12x_symbol", lambda *_a: object())
+    for hidden, sources, expect_vec in (
+        (2304, 2, True),
+        (2304, 1, False),
+        (2304, 3, False),
+        (2304, 4, False),
+        (4608, 2, False),
+    ):
+        src = torch.zeros((4, hidden), dtype=torch.bfloat16, device=device)
+        q = torch.zeros((1, hidden), dtype=torch.float32, device=device)
+        ns = (torch.ones((hidden,), dtype=torch.bfloat16, device=device),)
+        op = residual_mod.PreparedResidualMix(
+            src, q, ns, sources=sources, eps=1e-6, session=object(), name=f"mix_{hidden}_{sources}", examples={},
+        )
+        assert (op._vec_mix is not None) is expect_vec
+        assert (op.fused_compiled is None) is expect_vec
 
 
 # ---------------------------------------------------------------------------
@@ -968,13 +1039,14 @@ def test_splitk_router_tied_inputs_match_prepared_router(case):
 
 @torch.no_grad()
 @pytest.mark.parametrize("tokens", [1, 4, 8, 32])
-@pytest.mark.parametrize("sources,streams,addend", [(1, 1, False), (2, 3, False), (5, 1, True), (7, 3, True)])
-def test_vec_residual_mix_via_prepared_residual_mix_matches_triton(monkeypatch, tokens, sources, streams, addend):
+@pytest.mark.parametrize("streams,addend", [(1, False), (1, True), (3, False), (3, True)])
+def test_vec_residual_mix_via_prepared_residual_mix_matches_triton(monkeypatch, tokens, streams, addend):
     _require_sm120_cuda()
     from hyperflare_recipes.recipes.inkling2.residual import PreparedResidualMix
 
     device = torch.device("cuda:0")
-    torch.manual_seed(211 + tokens + sources * 7)
+    sources = 2
+    torch.manual_seed(211 + tokens + streams * 7 + int(addend) * 19)
     hidden, eps = 2304, 1e-6
     inputs = tuple(torch.randn((tokens, hidden), dtype=torch.bfloat16, device=device) for _ in range(sources))
     add = torch.randn((tokens, hidden), dtype=torch.bfloat16, device=device) if addend else None
@@ -1005,6 +1077,68 @@ def test_vec_residual_mix_via_prepared_residual_mix_matches_triton(monkeypatch, 
 
 
 @torch.no_grad()
+@pytest.mark.parametrize("hidden,sources", [(2304, 1), (2304, 3), (2304, 5), (4608, 2)])
+def test_prepared_residual_mix_sm120_falls_back_to_triton_outside_two_source_regime(hidden, sources):
+    _require_sm120_cuda()
+    from hyperflare_recipes.recipes.inkling2.residual import PreparedResidualMix
+
+    device = torch.device("cuda:0")
+    tokens, streams = 4, 3
+    source = torch.zeros((tokens, hidden), dtype=torch.bfloat16, device=device)
+    queries = torch.zeros((streams, hidden), dtype=torch.float32, device=device)
+    norms = tuple(torch.ones((hidden,), dtype=torch.bfloat16, device=device) for _ in range(streams))
+
+    with _make_session(device) as session:
+        op = PreparedResidualMix(
+            source, queries, norms, sources=sources, eps=1e-6,
+            session=session, name=f"fallback_mix_{hidden}_{sources}",
+        )
+        assert op._vec_mix is None
+        assert op.fused_compiled is not None
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("tokens,streams,addend", [(1, 1, False), (1, 3, True), (8, 3, False), (32, 1, True)])
+def test_vec_residual_mix_captures_single_cuda_graph_node(tokens, streams, addend):
+    """PreparedResidualMix on SM120 H=2304, S=2 captures as strictly one CUDA graph node."""
+    _require_sm120_cuda()
+    from cuda.bindings import driver
+    from hyperflare_recipes.recipes.inkling2.residual import PreparedResidualMix
+
+    device = torch.device("cuda:0")
+    torch.manual_seed(293 + tokens * 5 + streams * 11 + int(addend))
+    hidden, sources, eps = 2304, 2, 1e-6
+    inputs = tuple(torch.randn((tokens, hidden), dtype=torch.bfloat16, device=device) for _ in range(sources))
+    add = torch.randn((tokens, hidden), dtype=torch.bfloat16, device=device) if addend else None
+    queries = torch.randn((streams, hidden), dtype=torch.float32, device=device) * (hidden ** -0.5)
+    norms = tuple(torch.randn((hidden,), dtype=torch.bfloat16, device=device) for _ in range(streams))
+
+    with _make_session(device) as session:
+        op = PreparedResidualMix(
+            inputs[0], queries, norms, sources=sources, eps=eps,
+            session=session, name="sm120_vec_capture", addend=addend,
+        )
+        assert op._vec_mix is not None
+        session.tune()
+        expected = op(inputs, addend=add)
+        graph = torch.cuda.CUDAGraph(keep_graph=True)
+        with session.capture(), torch.cuda.graph(graph):
+            outputs = op(inputs, addend=add)
+        session.freeze()
+        status, _, count = driver.cuGraphGetNodes(graph.raw_cuda_graph())
+        assert status == driver.CUresult.CUDA_SUCCESS
+        assert count == 1
+        for _ in range(3):
+            before = torch.cuda.memory_stats()["allocation.all.allocated"]
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.cuda.memory_stats()["allocation.all.allocated"] == before
+            for got, want in zip(outputs, expected, strict=True):
+                torch.testing.assert_close(got, want, rtol=0, atol=0)
+        graph.reset()
+
+
+@torch.no_grad()
 def test_vec_residual_mix_shares_persistent_weights_across_instances():
     """PreparedVecResidualMix instances sharing examples and norms reuse one persistent FP32 weight."""
     _require_sm120_cuda()
@@ -1020,10 +1154,10 @@ def test_vec_residual_mix_shares_persistent_weights_across_instances():
 
     with _make_session(device) as session:
         first = PreparedResidualMix(
-            src_a, queries, norms, sources=4, eps=1e-6, session=session, name="mix_a", examples=examples,
+            src_a, queries, norms, sources=2, eps=1e-6, session=session, name="mix_a", examples=examples,
         )
         second = PreparedResidualMix(
-            src_b, queries, norms, sources=4, eps=1e-6, session=session, name="mix_b", examples=examples,
+            src_b, queries, norms, sources=2, eps=1e-6, session=session, name="mix_b", examples=examples,
         )
         assert first._vec_mix is not None
         assert second._vec_mix is not None
@@ -1294,10 +1428,17 @@ def test_prepared_attention_sm120_global_log_scaling_above_floor(monkeypatch, mo
 
 @torch.no_grad()
 @pytest.mark.parametrize(
-    "local,start_pos",
-    [(True, 0), (True, 256), (True, 1300), (False, 0), (False, 128)],
+    "local,starts_list,lengths_list",
+    [
+        (True, (0,), (197,)),
+        (True, (256,), (197,)),
+        (True, (1300,), (197,)),
+        (True, (256, 1300), (97, 100)),
+        (False, (0,), (197,)),
+        (False, (128,), (197,)),
+    ],
 )
-def test_prepared_attention_sm120_prefill_matches_reference(monkeypatch, local, start_pos):
+def test_prepared_attention_sm120_prefill_matches_reference(monkeypatch, local, starts_list, lengths_list):
     _require_sm120_cuda()
     from hyperflare_recipes.components.paged_batch import Metadata
     from hyperflare_recipes.recipes.inkling2.attention import LayerCache, PreparedAttention
@@ -1306,11 +1447,13 @@ def test_prepared_attention_sm120_prefill_matches_reference(monkeypatch, local, 
 
     device = torch.device("cuda:0")
     layer = 0 if local else 1
-    text, weights = _make_attention_fixtures(device, local=local, seed=607 + int(local) * 19 + start_pos)
+    text, weights = _make_attention_fixtures(
+        device, local=local, seed=607 + int(local) * 19 + sum(starts_list) + len(starts_list) * 7,
+    )
     geometry = RankGeometry.of(text, 1)
 
-    requests, tokens, blocks = 1, 256, 16
-    live_len = 197
+    requests, tokens, blocks = len(starts_list), 256, 16
+    live_len = sum(lengths_list)
     pool_sm120 = ContinuationPool.allocate(text, geometry, slots=4, pages=32, device=device)
     pool_ref = ContinuationPool.allocate(text, geometry, slots=4, pages=32, device=device)
 
@@ -1329,12 +1472,12 @@ def test_prepared_attention_sm120_prefill_matches_reference(monkeypatch, local, 
     _clone_pool_state(pool_sm120, pool_ref)
 
     meta = Metadata.allocate(tokens, requests, blocks, device, max_query_tokens=tokens)
-    starts = torch.tensor([start_pos], dtype=torch.int64, device=device)
-    lengths = torch.tensor([live_len], dtype=torch.int32, device=device)
-    state_rows = torch.tensor([1], dtype=torch.int64, device=device)
-    page_table = torch.arange(blocks, dtype=torch.int32, device=device).unsqueeze(0)
+    starts = torch.tensor(starts_list, dtype=torch.int64, device=device)
+    lengths = torch.tensor(lengths_list, dtype=torch.int32, device=device)
+    state_rows = torch.arange(1, requests + 1, dtype=torch.int64, device=device)
+    page_table = torch.arange(requests * blocks, dtype=torch.int32, device=device).view(requests, blocks)
     tok_ids = torch.zeros((requests, tokens), dtype=torch.int64, device=device)
-    meta.set(starts, lengths, state_rows, page_table, tok_ids, torch.tensor([1], dtype=torch.int32, device=device))
+    meta.set(starts, lengths, state_rows, page_table, tok_ids, torch.tensor([requests], dtype=torch.int32, device=device))
 
     streams = (torch.randn((tokens, text.hidden), dtype=torch.bfloat16, device=device) * 0.5,)
     if not local:
@@ -1480,7 +1623,6 @@ def test_sm121_parity_zero_extra_examples_and_single_router_scratch(monkeypatch,
         assert attn.gate is not None
 
         sm120_only_roles = {
-            "inkling.attention.sink_bf16",
             "inkling.attention.relative_source",
             "inkling.attention.sm120_staged_key",
             "inkling.attention.sm120_staged_value",

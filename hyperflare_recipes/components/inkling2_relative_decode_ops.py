@@ -16,20 +16,13 @@ from ignition.preparation.tuning import benchmark_resource, declare, register_fi
 
 from .native_operator import (
     is_sm120,
+    load_b12x_symbol,
     operand_aligned,
     persistent_zero_buffer,
     resolve_scratch,
     valid_attention_sink,
     valid_relative_logits,
 )
-
-
-def _relative_decode_module():
-    try:
-        from b12x.attention import relative_decode
-    except ImportError:
-        return None
-    return relative_decode
 
 
 @torch.library.custom_op(
@@ -126,8 +119,10 @@ def supports_relative_decode(
     """Whether SM120 TMA direct relative decode/verify attention supports this layer."""
     if not is_sm120(query.device) or query.dtype != torch.bfloat16:
         return False
-    relative_decode = _relative_decode_module()
+    relative_decode = load_b12x_symbol("b12x.attention.relative_decode")
     if relative_decode is None:
+        return False
+    if key_cache.device != query.device or value_cache.device != query.device:
         return False
     if key_cache.dtype != torch.float8_e4m3fn or value_cache.dtype != torch.float8_e4m3fn:
         return False
@@ -141,19 +136,35 @@ def supports_relative_decode(
         and operand_aligned(value_cache, 16)
     ):
         return False
-    if new_key is not None and (new_key.dtype != torch.bfloat16 or not operand_aligned(new_key, 16)):
+    if new_key is not None and (
+        new_key.device != query.device
+        or new_key.dtype != torch.bfloat16
+        or not operand_aligned(new_key, 16)
+    ):
         return False
-    if new_value is not None and (new_value.dtype != torch.bfloat16 or not operand_aligned(new_value, 16)):
+    if new_value is not None and (
+        new_value.device != query.device
+        or new_value.dtype != torch.bfloat16
+        or not operand_aligned(new_value, 16)
+    ):
         return False
     if relative_logits is not None and not valid_relative_logits(
         relative_logits, query, rel_extent=rel_extent
     ):
         return False
-    if gate is not None and (gate.dtype != torch.bfloat16 or not operand_aligned(gate, 8)):
+    if gate is not None and (
+        gate.device != query.device
+        or gate.dtype != torch.bfloat16
+        or not operand_aligned(gate, 8)
+    ):
         return False
     if sink is not None and not valid_attention_sink(sink, query):
         return False
-    if gated is not None and (gated.dtype != torch.bfloat16 or not operand_aligned(gated, 8)):
+    if gated is not None and (
+        gated.device != query.device
+        or gated.dtype != torch.bfloat16
+        or not operand_aligned(gated, 8)
+    ):
         return False
     page_or_window = int(key_cache.shape[1])
     if is_window and (page_or_window < window or page_or_window % 16 != 0):

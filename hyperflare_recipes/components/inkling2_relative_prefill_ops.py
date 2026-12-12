@@ -16,6 +16,7 @@ from ignition.preparation.tuning import benchmark_resource, declare, register_fi
 
 from .native_operator import (
     is_sm120,
+    load_b12x_symbol,
     operand_aligned,
     persistent_zero_buffer,
     resolve_scratch,
@@ -25,14 +26,6 @@ from .native_operator import (
 
 _BOUND_OPERAND = object()
 PREFILL_BLOCK_ALIGN = 64
-
-
-def _relative_prefill_module():
-    try:
-        from b12x.attention import relative_prefill
-    except ImportError:
-        return None
-    return relative_prefill
 
 
 @torch.library.custom_op(
@@ -111,10 +104,15 @@ def supports_relative_prefill(
     """Whether SM120 4D-TMA relative prefill attention supports this layer."""
     if not is_sm120(query.device) or query.dtype != torch.bfloat16:
         return False
-    relative_prefill = _relative_prefill_module()
+    relative_prefill = load_b12x_symbol("b12x.attention.relative_prefill")
     if relative_prefill is None:
         return False
-    if gate.dtype != torch.bfloat16 or gated.dtype != torch.bfloat16:
+    if (
+        gate.device != query.device
+        or gated.device != query.device
+        or gate.dtype != torch.bfloat16
+        or gated.dtype != torch.bfloat16
+    ):
         return False
     if not (
         operand_aligned(query, 16)
@@ -136,6 +134,8 @@ def supports_relative_prefill(
     is_window = window > 0
     if key_cache is not None or value_cache is not None:
         if key_cache is None or value_cache is None:
+            return False
+        if key_cache.device != query.device or value_cache.device != query.device:
             return False
         if key_cache.dtype != torch.float8_e4m3fn or value_cache.dtype != torch.float8_e4m3fn:
             return False
@@ -213,7 +213,6 @@ class PreparedRelativePrefillAttention:
         page_size = PREFILL_BLOCK_ALIGN if is_window else int(key_cache.shape[1])
         self.softmax_scale = float(softmax_scale)
         self.is_window = is_window
-        self.window = int(window)
 
         self.dummy_pt = persistent_zero_buffer(examples, (1, 1), torch.int32, device) if is_window else None
         sink_2d = sink.view(-1, int(query.shape[1])) if sink.ndim == 1 else sink

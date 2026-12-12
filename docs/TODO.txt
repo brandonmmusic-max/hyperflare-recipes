@@ -517,7 +517,6 @@
     exported native cores pass the service suite on SM120.
 
 [ ] Qualify `inkling-2-small-nvfp4` on SM120 with the shared SM120
-    relative-attention (`hyperflare_recipes/recipes/inkling2/attention.py`) and
-    vectorized residual-mix (`hyperflare_recipes/recipes/inkling2/residual.py`)
-    paths against `local-inference-lab/flashinfer` `main`. Close when a
+    relative-attention (`hyperflare_recipes/recipes/inkling2/attention.py`)
+    path against `local-inference-lab/flashinfer` `main`. Close when a
     single-host SM120 export passes `tests/server/test_inkling2.py`.

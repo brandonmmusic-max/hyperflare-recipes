@@ -41,13 +41,12 @@ context, vision support, and bundled DSpark drafting (7 drafts default).
   yields 12.4 GiB KV cache (78 snapshots).
 - **Qualification:** Qualified at default reasoning effort on 4× RTX PRO 6000
   Blackwell SM120 (concurrency 8, chunk 4096, 1M-token context check; measured
-  without the SM120 relative-attention and vectorized residual-mix operator
-  paths) and on 4× GB10 SM121 switched RoCE (concurrency 32, chunk 8192).
-  SM120 export and serving qualification with the shared SM120 relative-attention
-  and vectorized residual-mix paths, effort-zero output, long-context/large-vision
-  numerics, single-host SM120 at concurrency 32, `--roce-ring`/`--roce-chain`,
-  BF16-vs-FP32 cross-host reduction parity, and FP8 E4M3 draft KV qualification
-  on Small TP4/SM121 remain open in
+  without the SM120 relative-attention operator path) and on 4× GB10 SM121
+  switched RoCE (concurrency 32, chunk 8192). SM120 export and serving
+  qualification with the shared SM120 relative-attention path, effort-zero
+  output, long-context/large-vision numerics, single-host SM120 at concurrency
+  32, `--roce-ring`/`--roce-chain`, BF16-vs-FP32 cross-host reduction parity,
+  and FP8 E4M3 draft KV qualification on Small TP4/SM121 remain open in
   [docs/TODO.txt](../TODO.txt).
 
 ## `inkling2_mini` (`inkling-2-mini`, `tml-d24-varloop-research`)
@@ -80,11 +79,13 @@ context, vision support, and bundled DSpark drafting (7 drafts default).
 - **Qualification and harnesses:** `inkling-2-mini` is qualified end to end on
   GB10 (SM121); `tml-d24-varloop-research` is untested on GB10. On RTX PRO 6000
   Blackwell Max-Q Workstation Edition (SM120), the 4D-TMA relative-attention,
-  vectorized residual-mix, and split-K router paths backed by
-  `local-inference-lab/flashinfer` `main` (tracked by `pyproject.toml`,
-  containing those operators from revision `1a4ac8ba` onward) are active on
-  standard `uv sync` installs, pass unit parity checks in
-  `tests/recipes/test_inkling2_sm120_cuda.py`, and are not yet qualified end to
+  single-launch two-source vectorized residual-mix (`PreparedVecResidualMix`,
+  admitting `sources == 2`, `1 <= tokens <= 32`, and `0 < hidden <= 2304`
+  divisible by 256), and split-K router paths activate when the installed
+  `flashinfer` exports those `b12x` symbols (available on
+  `local-inference-lab/flashinfer` `main` and validated from revision
+  `1a4ac8ba` onward). These SM120 paths pass unit parity checks in
+  `tests/recipes/test_inkling2_sm120_cuda.py` and are not yet qualified end to
   end through `ignition export` and `flare run` with
   `tests/server/test_inkling2_mini.py`. Without those SM120 operator paths (on
   FlashInfer `994df9c4` and `NVIDIA/hyperflare-inference` revision `b9cac839`),

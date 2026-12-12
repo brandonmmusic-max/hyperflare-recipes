@@ -23,16 +23,15 @@ from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare
 
-from .native_operator import compile_triton, is_sm120, native_contract, native_plan, persistent_scalar_i32
+from .native_operator import (
+    compile_triton,
+    is_sm120,
+    load_b12x_symbol,
+    native_contract,
+    native_plan,
+    persistent_scalar_i32,
+)
 from .selected_attention import metadata_tensor, tensor_facts
-
-
-def _has_splitk_router_kernel() -> bool:
-    try:
-        from b12x.moe._inkling2_splitk_router import SplitKRouterGemvKernel  # noqa: F401
-    except ImportError:
-        return False
-    return True
 
 
 def _splitk_router_splits(k: int) -> int:
@@ -296,7 +295,10 @@ def _fake_splitk_router(source, weight, bias, partials, ids, weights, num_valid_
 
 def splitk_router_eligible(source, weight, bias, top_k) -> bool:
     """Whether SM120 split-K router projection and fused top-8 routing supports this layer."""
-    if not is_sm120(source.device) or not _has_splitk_router_kernel():
+    if (
+        not is_sm120(source.device)
+        or load_b12x_symbol("b12x.moe._inkling2_splitk_router", "SplitKRouterGemvKernel") is None
+    ):
         return False
     if source.ndim != 2 or weight.ndim != 2 or bias.ndim != 1:
         return False

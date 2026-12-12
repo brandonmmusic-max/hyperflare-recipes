@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, fields
+import importlib
 from weakref import WeakKeyDictionary
 
 import torch
@@ -33,13 +34,22 @@ def is_sm120(device) -> bool:
     return torch.cuda.get_device_capability(index) == (12, 0)
 
 
+def load_b12x_symbol(module: str, symbol: str | None = None):
+    """Lazily import a b12x module or attribute, returning ``None`` when unavailable."""
+    try:
+        loaded = importlib.import_module(module)
+    except ImportError:
+        return None
+    if symbol is None:
+        return loaded
+    return getattr(loaded, symbol, None)
+
+
 def resolve_scratch(specs, workspace):
     """Allocate or slice caller-owned scratch tensors matching ``specs``."""
     specs = tuple(specs)
     if not specs:
         return []
-    if workspace is None:
-        return [torch.empty(spec.shape, dtype=spec.dtype, device=spec.device) for spec in specs]
     values = planned_scratch(specs, workspace)
     return list(values) if isinstance(values, tuple) else [values]
 

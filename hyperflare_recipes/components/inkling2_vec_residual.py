@@ -21,27 +21,18 @@ from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare
 
-from .native_operator import is_sm120, native_contract, native_plan
-
-
-def _has_vec_residual_kernel() -> bool:
-    try:
-        from b12x.norm.inkling2_residual import VecResidualMixKernel  # noqa: F401
-    except ImportError:
-        return False
-    return True
+from .native_operator import is_sm120, load_b12x_symbol, native_contract, native_plan
 
 
 def supports_vec_residual_mix(tokens: int, hidden: int, sources: int, device) -> bool:
-    """Whether SM120 ``VecResidualMixKernel`` supports this residual mixture geometry."""
+    """Whether SM120 single-launch ``VecResidualMixKernel`` supports this residual mixture geometry."""
     return (
         is_sm120(device)
-        and _has_vec_residual_kernel()
+        and load_b12x_symbol("b12x.norm.inkling2_residual", "VecResidualMixKernel") is not None
+        and sources == 2
         and 1 <= tokens <= 32
-        and hidden > 0
+        and 0 < hidden <= 2304
         and hidden % 256 == 0
-        and hidden // 8 <= 1024
-        and 1 <= sources <= 8
     )
 
 
@@ -178,7 +169,10 @@ class PreparedVecResidualMix:
         if device.type == "cuda" and device.index is None:
             device = torch.device("cuda", torch.cuda.current_device())
         if not supports_vec_residual_mix(tokens, hidden, sources, device):
-            raise ValueError("vectorized residual mix requires SM120 with tokens <= 32, hidden % 256 == 0, and 1 <= sources <= 8")
+            raise ValueError(
+                "vectorized residual mix requires SM120 with sources == 2, "
+                "1 <= tokens <= 32, and 0 < hidden <= 2304 divisible by 256"
+            )
         if (
             source.dtype != torch.bfloat16
             or not source.is_contiguous()
@@ -253,7 +247,7 @@ class PreparedVecResidualMix:
         blocks_ex = declaration_tensor(
             examples,
             "inkling.vec_residual.blocks",
-            (max(1, sources - 1), tokens, hidden),
+            (1, tokens, hidden),
             torch.bfloat16,
             device,
         )
@@ -307,12 +301,7 @@ class PreparedVecResidualMix:
             if addend is not None:
                 self._validate_runtime_tensor(addend, "addend")
         last = sources[-1]
-        if self.sources == 1:
-            blocks = last.unsqueeze(0)
-        elif self.sources == 2:
-            blocks = sources[0].unsqueeze(0)
-        else:
-            blocks = torch.stack(sources[:-1], dim=0)
+        blocks = sources[0].unsqueeze(0)
         extra = last if addend is None else addend
         output = torch.empty((self.streams, self.tokens, self.hidden), dtype=torch.bfloat16, device=last.device)
         _execute_vec_residual_mix(blocks, last, extra, self.queries, self.weight, output, self.plan.handle)
