@@ -159,7 +159,9 @@ class PreparedSparseMLA:
         self.scratch_layout = tuple((tuple(spec.shape), spec.dtype) for spec in self.plan.scratch_specs())
         self._scratch_output_view = None
         self._scratch_lse_view = None
-        if len(self.scratch_layout) == 1 and self.scratch_layout[0][1] == torch.uint8:
+        if (len(self.scratch_layout) == 1
+                and len(self.scratch_layout[0][0]) == 1
+                and self.scratch_layout[0][1] == torch.uint8):
             try:
                 from b12x.attention.sparse_mla._preparation import state as _mla_state
 

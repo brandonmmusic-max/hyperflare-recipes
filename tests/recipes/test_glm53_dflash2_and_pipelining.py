@@ -1068,6 +1068,7 @@ def test_sparse_mla_in_scratch_bounds_guard_cpu(monkeypatch):
         caps_heads=heads,
         caps_v_dim=v_dim,
         lse_shape=None,
+        scratch_shape=None,
     ):
         fake_state = SimpleNamespace(
             caps=SimpleNamespace(
@@ -1090,8 +1091,9 @@ def test_sparse_mla_in_scratch_bounds_guard_cpu(monkeypatch):
         monkeypatch.setitem(sys.modules, "b12x.attention.sparse_mla._preparation", prep_mod)
 
         op = object.__new__(PreparedSparseMLA)
+        shape = (scratch_nbytes,) if scratch_shape is None else scratch_shape
         op.plan = SimpleNamespace(
-            scratch_specs=lambda: (SimpleNamespace(shape=(scratch_nbytes,), dtype=torch.uint8),)
+            scratch_specs=lambda: (SimpleNamespace(shape=shape, dtype=torch.uint8),)
         )
         op.inputs = {"kv_cache": torch.empty(1, dtype=torch.uint8), "attention_sink": None}
         op.output_layout = ((rows, heads, v_dim), (heads * v_dim, v_dim, 1), torch.bfloat16)
@@ -1131,6 +1133,9 @@ def test_sparse_mla_in_scratch_bounds_guard_cpu(monkeypatch):
     assert _run_case(512, 0, 256, return_lse=False, caps_v_dim=v_dim * 2) == (None, None)
     assert _run_case(512, 0, 256, return_lse=True, lse_shape=(rows + 1, heads)) == (None, None)
     assert _run_case(512, 0, 256, return_lse=True, lse_shape=(rows, heads + 1)) == (None, None)
+
+    # Non-1D uint8 scratch layouts disable 1D byte-slice aliasing.
+    assert _run_case(512, 0, 256, return_lse=True, scratch_shape=(2, 256)) == (None, None)
 
 
 def test_dflash2_mxfp8_manifest_validation_synthetic_cpu(tmp_path):

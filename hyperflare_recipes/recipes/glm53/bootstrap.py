@@ -385,6 +385,27 @@ def _memory_breakdown(device, *, weights, continuation, kv, operator_scratch, de
             "available": device_memory_info(device)[0], "cuda_free": torch.cuda.mem_get_info(device)[0]}
 
 
+def _convert_dflash_draft_head(head, draft_head_quantization: str | None):
+    """Quantize the target vocabulary shard into a DFlash2 proposal head when configured."""
+    if draft_head_quantization is None:
+        return None
+    from hyperflare_recipes.components.vocabulary import (
+        mxfp8_draft_head,
+        nvfp4_draft_head,
+        nvfp4_draft_projection,
+    )
+
+    if draft_head_quantization == "mxfp8":
+        if not isinstance(head, torch.Tensor) or head.dtype != torch.bfloat16:
+            raise ValueError("MXFP8 draft head conversion requires BF16 target vocabulary weights")
+        return mxfp8_draft_head(head)
+    if draft_head_quantization == "nvfp4":
+        if isinstance(head, torch.Tensor) and head.dtype == torch.bfloat16:
+            return nvfp4_draft_head(head)
+        return nvfp4_draft_projection(head)
+    raise ValueError(f"unsupported draft head quantization {draft_head_quantization!r}")
+
+
 @torch.no_grad()
 @with_autotune_effort
 def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, progress=None, core_storage=None) -> PreparedModel:
@@ -441,7 +462,13 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
     p8_config = None
     if release is not None:
         if has_mtp:
-            require_trellismx_mtp_support(release.mtp_layer is not None, f"TrellisMX release {release.root}")
+            from .trellismx import MTP_LAYER
+
+            require_trellismx_mtp_support(
+                release.mtp_layer is not None,
+                f"TrellisMX release {release.root}",
+                mtp_layer=MTP_LAYER,
+            )
         from .trellismx import p8_settings
 
         # Resolving b12x's in-tree P8 backend here fails before loading when this b12x lacks it.
@@ -498,21 +525,8 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
                                               online_mxfp8=config.online_mxfp8)
         draft_embedding = rank_draft_embedding(weights.tree.model.language_model.embed_tokens.weight, shard)
         if config.draft_head_quantization is not None:
-            from hyperflare_recipes.components.vocabulary import (
-                mxfp8_draft_head,
-                nvfp4_draft_head,
-                nvfp4_draft_projection,
-            )
-
             with transient_storage_context(core_storage):
-                if config.draft_head_quantization == "mxfp8":
-                    if not isinstance(weights.head, torch.Tensor) or weights.head.dtype != torch.bfloat16:
-                        raise ValueError("MXFP8 draft head conversion requires BF16 target vocabulary weights")
-                    draft_head = mxfp8_draft_head(weights.head)
-                elif isinstance(weights.head, torch.Tensor) and weights.head.dtype == torch.bfloat16:
-                    draft_head = nvfp4_draft_head(weights.head)
-                else:
-                    draft_head = nvfp4_draft_projection(weights.head)
+                draft_head = _convert_dflash_draft_head(weights.head, config.draft_head_quantization)
     torch.cuda.empty_cache()
     if torch.cuda.get_device_properties(device).is_integrated:
         from ignition.preparation.host_memory import release_page_cache

@@ -16,7 +16,6 @@ import torch
 
 from hyperflare_recipes.components.trellismx_release import (
     PER_EXPERT_MANIFEST_SCHEMA,
-    TRELLISMX_PER_EXPERT_OVERLAY,
     expected_per_expert_sidecars,
     trellismx_files_present,
     validate_per_expert_trellismx_manifest,
@@ -27,8 +26,10 @@ from hyperflare_recipes.recipes.glm53.trellismx import (
     GLOBAL_INTERMEDIATE,
     HIDDEN_SIZE,
     NUM_EXPERTS,
+    ROUTED_LAYERS,
     SWIGLU_LIMIT,
     TOP_K,
+    TRELLISMX_PER_EXPERT_OVERLAY,
     TrellisMxRelease,
     TrellisMxSidecar,
     is_trellismx_overlay,
@@ -292,7 +293,9 @@ def test_real_2375_checkpoint_resolution_planning_and_vision_audit():
     assert manifest_2375["schema"] == PER_EXPERT_MANIFEST_SCHEMA
     assert checkpoint_assets_root(CHECKPOINT_2375, TRELLISMX_PER_EXPERT_OVERLAY) == CHECKPOINT_2375
     assert trellismx_files_present(
-        CHECKPOINT_2375, expected_total_bytes=int(manifest_2375["total_sidecar_bytes"])
+        CHECKPOINT_2375,
+        expected_total_bytes=int(manifest_2375["total_sidecar_bytes"]),
+        layers=ROUTED_LAYERS,
     ) is True
     resolved.verify(CHECKPOINT_2375.parent)
 
@@ -375,7 +378,7 @@ def test_real_2375_checkpoint_resolution_planning_and_vision_audit():
 
 def _populate_per_expert_sidecars(root: Path, total_bytes: int, *, omit: int = 0) -> list[Path]:
     """Create per-expert TP4 sidecars under ``root/sidecars`` summing to ``total_bytes``."""
-    expected = sorted(expected_per_expert_sidecars())
+    expected = sorted(expected_per_expert_sidecars(ROUTED_LAYERS))
     selected = expected[:len(expected) - omit]
     base_size, remainder = divmod(total_bytes, len(selected))
     created: list[Path] = []
@@ -391,7 +394,7 @@ def _populate_per_expert_sidecars(root: Path, total_bytes: int, *, omit: int = 0
 
 def _per_expert_manifest_files(total_bytes: int) -> list[dict[str, object]]:
     """Build the 168-entry overlay manifest ``files`` inventory summing to ``total_bytes``."""
-    expected = sorted(expected_per_expert_sidecars())
+    expected = sorted(expected_per_expert_sidecars(ROUTED_LAYERS))
     base_size, remainder = divmod(total_bytes, len(expected))
     return [
         {"path": rel, "bytes": base_size + (1 if index < remainder else 0)}
@@ -431,7 +434,7 @@ def test_local_v2_resolution_accounts_for_sidecar_bytes_and_rejects_missing_side
     one_sidecar = root / "sidecars" / "p8-layer-003-tp4-rank-0.safetensors"
     with open(one_sidecar, "wb") as handle:
         handle.truncate(sidecar_bytes)
-    assert trellismx_files_present(root, expected_total_bytes=sidecar_bytes) is False
+    assert trellismx_files_present(root, expected_total_bytes=sidecar_bytes, layers=ROUTED_LAYERS) is False
     with pytest.raises(UsageError, match="168-file"):
         core_resolve(str(root), recipes=recipes())
     one_sidecar.unlink()
@@ -439,7 +442,7 @@ def test_local_v2_resolution_accounts_for_sidecar_bytes_and_rejects_missing_side
     # 167 of 168 files summing to total_sidecar_bytes must also be rejected.
     created_167 = _populate_per_expert_sidecars(root, sidecar_bytes, omit=1)
     assert len(created_167) == 167
-    assert trellismx_files_present(root, expected_total_bytes=sidecar_bytes) is False
+    assert trellismx_files_present(root, expected_total_bytes=sidecar_bytes, layers=ROUTED_LAYERS) is False
     with pytest.raises(UsageError, match="168-file"):
         core_resolve(str(root), recipes=recipes())
     for path in created_167:
@@ -448,7 +451,7 @@ def test_local_v2_resolution_accounts_for_sidecar_bytes_and_rejects_missing_side
     # All 168 files with wrong total byte count must be rejected.
     created_wrong_total = _populate_per_expert_sidecars(root, sidecar_bytes - 16, omit=0)
     assert len(created_wrong_total) == 168
-    assert trellismx_files_present(root, expected_total_bytes=sidecar_bytes) is False
+    assert trellismx_files_present(root, expected_total_bytes=sidecar_bytes, layers=ROUTED_LAYERS) is False
     with pytest.raises(UsageError, match="total_sidecar_bytes"):
         core_resolve(str(root), recipes=recipes())
     for path in created_wrong_total:
@@ -462,8 +465,8 @@ def test_local_v2_resolution_accounts_for_sidecar_bytes_and_rejects_missing_side
     assert resolved.checkpoint.stored_bytes == 111_306_433_098
     assert resolved.checkpoint.device_bytes == 111_306_433_098
     assert resolved.checkpoint.expansion_bytes == 17_826_328_030
-    assert trellismx_files_present(root, expected_total_bytes=sidecar_bytes) is True
-    assert trellismx_files_present(root, expected_total_bytes=sidecar_bytes - 1) is False
+    assert trellismx_files_present(root, expected_total_bytes=sidecar_bytes, layers=ROUTED_LAYERS) is True
+    assert trellismx_files_present(root, expected_total_bytes=sidecar_bytes - 1, layers=ROUTED_LAYERS) is False
 
     # A zero-byte sidecar file inside the 168-file set must be rejected even if total bytes match.
     first_size = created_168[0].stat().st_size
@@ -472,17 +475,19 @@ def test_local_v2_resolution_accounts_for_sidecar_bytes_and_rejects_missing_side
         handle.truncate(0)
     with open(created_168[1], "wb") as handle:
         handle.truncate(first_size + second_size)
-    assert trellismx_files_present(root, expected_total_bytes=sidecar_bytes) is False
+    assert trellismx_files_present(root, expected_total_bytes=sidecar_bytes, layers=ROUTED_LAYERS) is False
 
     # Restore positive size, then verify an extra unexpected sidecar file is rejected.
     with open(created_168[0], "wb") as handle:
         handle.truncate(first_size)
     with open(created_168[1], "wb") as handle:
         handle.truncate(second_size)
-    assert trellismx_files_present(root, expected_total_bytes=sidecar_bytes) is True
+    assert trellismx_files_present(root, expected_total_bytes=sidecar_bytes, layers=ROUTED_LAYERS) is True
     extra = root / "sidecars" / "p8-layer-045-tp4-rank-0.safetensors"
     extra.write_bytes(b"extra")
-    assert trellismx_files_present(root, expected_total_bytes=sidecar_bytes) is False
+    assert trellismx_files_present(root, expected_total_bytes=sidecar_bytes, layers=ROUTED_LAYERS) is False
+    # Custom layer parameterizations produce exact sidecar inventories for arbitrary models.
+    assert len(expected_per_expert_sidecars(range(1, 3), world_size=2)) == 4
 
 
 def test_remote_hub_v2_resolution_accounts_for_sidecar_bytes_without_local_sidecars(tmp_path, monkeypatch):
@@ -855,7 +860,7 @@ def test_inspect_replacement_validates_optional_manifest_files_field(tmp_path):
         inspect_replacement,
     )
 
-    expected_paths = sorted(expected_per_expert_sidecars())
+    expected_paths = sorted(expected_per_expert_sidecars(ROUTED_LAYERS))
     valid_files = [{"path": path, "bytes": 10} for path in expected_paths]
     total_sidecar_bytes = 10 * len(expected_paths)
 

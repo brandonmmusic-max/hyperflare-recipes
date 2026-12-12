@@ -4,12 +4,12 @@
 """TrellisMX overlay checkpoint layout and manifest validation.
 
 A TrellisMX release overlays per-layer, per-rank routed-expert sidecars on a
-carrier checkpoint. Uniform-rate v1 releases (``TRELLISMX_OVERLAY``) place the
-manifest, sidecars, and encoder transform at the release root and the carrier
-safetensors index, tokenizer, chat template, and generation configuration under
-``carrier/``. Per-expert v2 releases (``TRELLISMX_PER_EXPERT_OVERLAY``) place
-the BF16 carrier files at the release root alongside ``trellismx-manifest.json``
-and ``sidecars/``.
+carrier checkpoint. Uniform-rate v1 releases (built via ``trellismx_overlay``)
+place the manifest, sidecars, and encoder transform at the release root and the
+carrier safetensors index, tokenizer, chat template, and generation
+configuration under ``carrier/``. Per-expert v2 releases (built via
+``trellismx_per_expert_overlay``) place the BF16 carrier files at the release
+root alongside ``trellismx-manifest.json`` and ``sidecars/``.
 
 Both overlays plug into core Ignition's generic ``CheckpointOverlay`` contract
 without importing PyTorch, Transformers, or Heliopause.
@@ -17,7 +17,7 @@ without importing PyTorch, Transformers, or Heliopause.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 from ignition.declaration import CheckpointOverlay
@@ -25,8 +25,6 @@ from ignition.declaration import CheckpointOverlay
 MANIFEST_NAME = "trellismx-manifest.json"
 MANIFEST_SCHEMA = "trellismx.hf-overlay-release.v1"
 PER_EXPERT_MANIFEST_SCHEMA = "trellismx-p8-per-expert-release.v2"
-PER_EXPERT_FIRST_LAYER = 3
-PER_EXPERT_LAST_LAYER = 44
 PER_EXPERT_WORLD_SIZE = 4
 SUPPORTED_WORLD_SIZES = (4,)
 PER_EXPERT_SCALE_STORAGES = ("plain", "csf")
@@ -41,20 +39,35 @@ def sidecar_path(layer: int, rank: int, world_size: int) -> str:
     return f"{SIDECAR_DIRECTORY}/p8-layer-{layer:03d}-tp{world_size}-rank-{rank}.safetensors"
 
 
-def expected_per_expert_sidecars() -> frozenset[str]:
-    """Return the 168 release-relative sidecar paths required by a v2 per-expert release."""
+def expected_per_expert_sidecars(
+    layers: Iterable[int],
+    *,
+    world_size: int = PER_EXPERT_WORLD_SIZE,
+) -> frozenset[str]:
+    """Return the release-relative sidecar paths required for ``layers`` at ``world_size``."""
+    layer_tuple = tuple(layers)
+    if not layer_tuple:
+        raise ValueError("expected_per_expert_sidecars requires at least one routed layer")
+    if type(world_size) is not int or world_size <= 0:
+        raise ValueError(f"world_size must be a positive integer, got {world_size!r}")
     return frozenset(
-        sidecar_path(layer, rank, PER_EXPERT_WORLD_SIZE)
-        for layer in range(PER_EXPERT_FIRST_LAYER, PER_EXPERT_LAST_LAYER + 1)
-        for rank in range(PER_EXPERT_WORLD_SIZE)
+        sidecar_path(layer, rank, world_size)
+        for layer in layer_tuple
+        for rank in range(world_size)
     )
 
 
-def require_trellismx_mtp_support(has_mtp_layer: bool, source: object) -> None:
-    """Reject MTP speculation for a TrellisMX release that carries no layer-45 sidecar."""
+def require_trellismx_mtp_support(
+    has_mtp_layer: bool,
+    source: object,
+    *,
+    mtp_layer: int | None = None,
+) -> None:
+    """Reject MTP speculation for a TrellisMX release that carries no MTP sidecar."""
     if not has_mtp_layer:
+        target = f"MTP layer {mtp_layer} sidecar" if mtp_layer is not None else "MTP sidecar"
         raise ValueError(
-            f"{source} ships no MTP layer 45 sidecar; prepare with --speculative-method dflash2 or --no-mtp"
+            f"{source} ships no {target}; prepare with --speculative-method dflash2 or --no-mtp"
         )
 
 
@@ -166,27 +179,50 @@ def validate_per_expert_trellismx_manifest(manifest: Mapping[str, object]) -> No
         raise ValueError(f"per-expert TrellisMX total_sidecar_bytes must be positive int, got {total_bytes!r}")
 
 
-TRELLISMX_OVERLAY = CheckpointOverlay(
-    manifest=MANIFEST_NAME,
-    schema=MANIFEST_SCHEMA,
-    assets_subdir=CARRIER_DIRECTORY,
-    required_files=(TRANSFORM_PATH,),
-)
+def trellismx_overlay(
+    *,
+    manifest: str = MANIFEST_NAME,
+    schema: str = MANIFEST_SCHEMA,
+    assets_subdir: str = CARRIER_DIRECTORY,
+    required_files: tuple[str, ...] = (TRANSFORM_PATH,),
+) -> CheckpointOverlay:
+    """Build a uniform-rate TrellisMX v1 ``CheckpointOverlay`` declaration."""
+    return CheckpointOverlay(
+        manifest=manifest,
+        schema=schema,
+        assets_subdir=assets_subdir,
+        required_files=required_files,
+    )
 
-TRELLISMX_PER_EXPERT_OVERLAY = CheckpointOverlay(
-    manifest=MANIFEST_NAME,
-    schema=PER_EXPERT_MANIFEST_SCHEMA,
-    assets_subdir="",
-    required_files=(),
-)
+
+def trellismx_per_expert_overlay(
+    *,
+    manifest: str = MANIFEST_NAME,
+    schema: str = PER_EXPERT_MANIFEST_SCHEMA,
+    assets_subdir: str = "",
+    required_files: tuple[str, ...] = (),
+) -> CheckpointOverlay:
+    """Build a per-expert TrellisMX v2 ``CheckpointOverlay`` declaration."""
+    return CheckpointOverlay(
+        manifest=manifest,
+        schema=schema,
+        assets_subdir=assets_subdir,
+        required_files=required_files,
+    )
 
 
-def trellismx_files_present(root: str | Path, *, expected_total_bytes: int) -> bool:
-    """Report whether all 168 v2 per-expert sidecar files exist with positive sizes summing to ``expected_total_bytes``."""
+def trellismx_files_present(
+    root: str | Path,
+    *,
+    expected_total_bytes: int,
+    layers: Iterable[int],
+    world_size: int = PER_EXPERT_WORLD_SIZE,
+) -> bool:
+    """Report whether every sidecar for ``layers`` and ``world_size`` exists with sizes summing to ``expected_total_bytes``."""
     sidecars_dir = Path(root).expanduser() / SIDECAR_DIRECTORY
     if not sidecars_dir.is_dir():
         return False
-    expected = expected_per_expert_sidecars()
+    expected = expected_per_expert_sidecars(layers, world_size=world_size)
     present = {
         f"{SIDECAR_DIRECTORY}/{entry.name}": entry.stat().st_size
         for entry in sidecars_dir.iterdir()
@@ -201,12 +237,11 @@ def trellismx_files_present(root: str | Path, *, expected_total_bytes: int) -> b
 
 __all__ = [
     "CARRIER_DIRECTORY", "MANIFEST_NAME", "MANIFEST_SCHEMA",
-    "PER_EXPERT_FIRST_LAYER", "PER_EXPERT_LAST_LAYER", "PER_EXPERT_MANIFEST_SCHEMA",
-    "PER_EXPERT_SCALE_STORAGES", "PER_EXPERT_WORLD_SIZE", "SIDECAR_DIRECTORY",
-    "SUPPORTED_WORLD_SIZES", "TRANSFORM_PATH", "TRELLISMX_OVERLAY",
-    "TRELLISMX_PER_EXPERT_OVERLAY", "expected_per_expert_sidecars",
+    "PER_EXPERT_MANIFEST_SCHEMA", "PER_EXPERT_SCALE_STORAGES",
+    "PER_EXPERT_WORLD_SIZE", "SIDECAR_DIRECTORY", "SUPPORTED_WORLD_SIZES",
+    "TRANSFORM_PATH", "expected_per_expert_sidecars",
     "parse_trellismx_allocation", "require_trellismx_mtp_support", "sidecar_path",
-    "trellismx_files_present",
+    "trellismx_files_present", "trellismx_overlay", "trellismx_per_expert_overlay",
     "validate_manifest_files_inventory",
     "validate_per_expert_trellismx_manifest", "validate_trellismx_manifest",
 ]

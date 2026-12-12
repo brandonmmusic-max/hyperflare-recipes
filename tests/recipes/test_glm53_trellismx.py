@@ -15,10 +15,9 @@ import pytest
 
 from ignition.preparation.checkpoint import checkpoint_assets_root, read_overlay_manifest
 
-from hyperflare_recipes.components.trellismx_release import TRELLISMX_OVERLAY
 from hyperflare_recipes.recipes.glm53.trellismx import (
     BITS, CHECKPOINT_ID, GLOBAL_INTERMEDIATE, HIDDEN_SIZE, MANIFEST_SCHEMA, MTP_LAYER, NUM_EXPERTS,
-    SIDECAR_CONTRACT, SIDECAR_IDENTITY, SWIGLU_LIMIT, TENSOR_DTYPES, TOP_K,
+    SIDECAR_CONTRACT, SIDECAR_IDENTITY, SWIGLU_LIMIT, TENSOR_DTYPES, TOP_K, TRELLISMX_OVERLAY,
     WORLD_SIZE, _verified_sidecar, expected_tensor_shapes, is_trellismx_overlay, load_trellis_experts,
     prepare_trellismx_experts, sidecar_header, validate_sidecar_metadata, validate_sidecar_tensors,
 )
@@ -1138,44 +1137,18 @@ def test_attach_p8_runtime_persists_all_retained_tensors_under_strict_transient(
         runtime.zero_lut = torch.zeros((1,), dtype=torch.uint8)
         runtime.zero_rotation = torch.zeros((1,), dtype=torch.float16)
 
-        def _build_dummy_descriptors(w13_stream, w2_stream):
-            return (
-                w13_stream.view(torch.uint8).reshape(-1)[: experts * 2 * local * 4].reshape(experts, 2 * local, 4),
-                w2_stream.view(torch.uint8).reshape(-1)[: experts * hidden * 4].reshape(experts, hidden, 4),
-            )
-
-        runtime._build_dummy_descriptors = _build_dummy_descriptors
-        runtime.w13_dummy, runtime.w2_dummy = _build_dummy_descriptors(runtime.w13_stream, runtime.w2_stream)
-
-        def _collect_tensors(root):
-            found = []
-            seen = set()
-
-            def _walk(obj):
-                if obj is None or id(obj) in seen:
-                    return
-                seen.add(id(obj))
-                if isinstance(obj, torch.Tensor):
-                    found.append(obj)
-                elif dataclasses.is_dataclass(obj) and not isinstance(obj, type):
-                    for field in dataclasses.fields(obj):
-                        _walk(getattr(obj, field.name))
-                elif isinstance(obj, (tuple, list)):
-                    for item in obj:
-                        _walk(item)
-                elif isinstance(obj, dict):
-                    for val in obj.values():
-                        _walk(val)
-                elif hasattr(obj, "__dict__"):
-                    for val in vars(obj).values():
-                        _walk(val)
-
-            _walk(root)
-            return found
+        # Omit _build_dummy_descriptors to verify dummy views rebind directly via persisted stream storage.
+        runtime.w13_dummy = (
+            runtime.w13_stream.reshape(-1).view(torch.uint8)[: experts * 2 * local * 4].reshape(experts, 2 * local, 4)
+        )
+        runtime.w2_dummy = (
+            runtime.w2_stream.reshape(-1).view(torch.uint8)[: experts * hidden * 4].reshape(experts, hidden, 4)
+        )
+        assert not hasattr(runtime, "_build_dummy_descriptors")
 
         # Keep the initial transient tensors alive until verification so CPU malloc cannot
         # recycle a freed transient address for a persisted clone during the test.
-        transient_tensors = _collect_tensors((prepared, runtime))
+        transient_tensors = _collect_reachable_tensors((prepared, runtime))
         transient_ptrs = {t.untyped_storage().data_ptr() for t in transient_tensors}
         persisted_tensors = []
         recorded_ptrs = set()
@@ -1208,7 +1181,7 @@ def test_attach_p8_runtime_persists_all_retained_tensors_under_strict_transient(
             device=torch.device("cpu"),
         )
         persisted_ptrs = {t.untyped_storage().data_ptr() for t in persisted_tensors}
-        retained_ptrs = {t.untyped_storage().data_ptr() for t in _collect_tensors(attached)}
+        retained_ptrs = {t.untyped_storage().data_ptr() for t in _collect_reachable_tensors(attached)}
 
         assert retained_ptrs, "attached bundle must hold persisted tensors"
         assert retained_ptrs.isdisjoint(transient_ptrs), (
@@ -1234,25 +1207,400 @@ def test_attach_p8_runtime_persists_all_retained_tensors_under_strict_transient(
             del sys.modules[name]
 
 
+def _collect_reachable_tensors(root, *, exclude_ids: set[int] | None = None):
+    """Collect every torch.Tensor reachable through dataclasses, containers, and object dicts."""
+    import dataclasses
+    import torch
+
+    found = []
+    seen = set() if exclude_ids is None else set(exclude_ids)
+
+    def _walk(obj):
+        if obj is None or id(obj) in seen:
+            return
+        seen.add(id(obj))
+        if isinstance(obj, torch.Tensor):
+            found.append(obj)
+        elif dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+            for field in dataclasses.fields(obj):
+                _walk(getattr(obj, field.name))
+        elif isinstance(obj, (tuple, list)):
+            for item in obj:
+                _walk(item)
+        elif isinstance(obj, dict):
+            for val in obj.values():
+                _walk(val)
+        elif hasattr(obj, "__dict__"):
+            for val in vars(obj).values():
+                _walk(val)
+
+    _walk(root)
+    return found
+
+
+def _build_synthetic_p8_case(mode: str):
+    """Build a small valid uniform K4 or four-rate per-expert CSF payload for real b12x P8 tests."""
+    import torch
+    from b12x.moe._shared.p8.p8_coupled_scales import SCALE_NAMES, rank_local_coupled_signs, tensor_sha256
+    from b12x.moe._shared.p8.rates import (
+        CSF_ROW_BASE_ENCODING,
+        PAIR_MIX_INCREMENT,
+        PAIR_MIX_MULTIPLIER,
+        PER_EXPERT_SCHEMA_V2,
+        RATE_CODE,
+    )
+
+    experts, hidden, local, top_k = 8, HIDDEN_SIZE, 512, TOP_K
+    gen = torch.Generator().manual_seed(42)
+    if mode == "uniform_k4":
+        tensors = {
+            "w13_trellis": torch.randint(0, 1 << 15, (2, experts, hidden // 16, local // 16, 64),
+                                         generator=gen, dtype=torch.int16),
+            "w2_trellis": torch.randint(0, 1 << 15, (experts, local // 16, hidden // 16, 64),
+                                        generator=gen, dtype=torch.int16),
+            "w13_scale_ue8m0": torch.full((experts, 2 * local, hidden // 32), 127, dtype=torch.uint8),
+            "w2_scale_ue8m0": torch.full((experts, hidden, local // 32), 127, dtype=torch.uint8),
+            "intermediate_scales_fp16": torch.ones((experts, 3 * local), dtype=torch.float16),
+            "coupled_sign_draw_u8": torch.zeros((experts,), dtype=torch.uint8),
+            "gate_up_suh_fp16": torch.ones((hidden,), dtype=torch.float16),
+            "down_svh_fp16": torch.ones((hidden,), dtype=torch.float16),
+        }
+        metadata = dict(SIDECAR_IDENTITY, **SIDECAR_CONTRACT)
+        metadata.update(
+            schema="glm53-p8-coupled-h512-h128-tp1-rank.v1",
+            layer="3",
+            rank="0",
+            world_size="1",
+            local_atom_begin="0",
+            global_intermediate=str(local),
+            slice_begin="0",
+            slice_end=str(local),
+            source_design_sha256="a" * 64,
+            encoder_transform_sha256="b" * 64,
+            compander_scale="2.0",
+            sha256_coupled_signs_fp16=tensor_sha256(
+                rank_local_coupled_signs(intermediate=local, rank=0, world_size=1)
+            ),
+        )
+        for name in SCALE_NAMES:
+            metadata[f"sha256_{name}"] = tensor_sha256(tensors[name])
+        release = types.SimpleNamespace(per_expert=False, transform_sha256="b" * 64)
+        entry = types.SimpleNamespace(source_design_sha256="a" * 64)
+        return tensors, metadata, release, entry, experts, hidden, local, top_k
+
+    if mode in ("per_expert_csf", "per_expert_csf_inline"):
+        rates_list = ("k2", "p25", "k3", "k4")
+        tile_i16 = {"k2": 32, "p25": 40, "k3": 48, "k4": 64}
+        tensors = {
+            "expert_rate_u8": torch.tensor([RATE_CODE[r] for r in rates_list for _ in range(2)], dtype=torch.uint8),
+            "expert_slot_u16": torch.tensor([0, 1] * 4, dtype=torch.int16),
+            "intermediate_scales_fp16": torch.ones((experts, 3 * local), dtype=torch.float16),
+            "gate_up_suh_fp16": torch.ones((hidden,), dtype=torch.float16),
+            "down_svh_fp16": torch.ones((hidden,), dtype=torch.float16),
+            "w13_scale_csf_base": torch.full((experts * 2 * local,), 127, dtype=torch.uint8),
+            "w13_scale_csf_bitplane": torch.zeros((experts * 2 * local, (hidden // 32 + 7) // 8), dtype=torch.uint8),
+            "w13_scale_csf_exceptions": torch.empty((0,), dtype=torch.uint8),
+            "w13_scale_csf_exc_index": torch.empty((0,), dtype=torch.int32),
+            "w2_scale_csf_base": torch.full((experts * hidden,), 127, dtype=torch.uint8),
+            "w2_scale_csf_bitplane": torch.zeros((experts * hidden, (local // 32 + 7) // 8), dtype=torch.uint8),
+            "w2_scale_csf_exceptions": torch.empty((0,), dtype=torch.uint8),
+            "w2_scale_csf_exc_index": torch.empty((0,), dtype=torch.int32),
+        }
+        for rate in rates_list:
+            tensors[f"w13_trellis_{rate}"] = torch.randint(
+                0, 1 << 15, (2, 2, hidden // 16, local // 16, tile_i16[rate]), generator=gen, dtype=torch.int16
+            )
+            tensors[f"w2_trellis_{rate}"] = torch.randint(
+                0, 1 << 15, (2, local // 16, hidden // 16, tile_i16[rate]), generator=gen, dtype=torch.int16
+            )
+        metadata = {
+            "schema": PER_EXPERT_SCHEMA_V2,
+            "law": "procedural-npk",
+            "compander_scale": "2.0",
+            "alphabet": "e4m3",
+            "scale": "ue8m0-k32",
+            "scale_storage": "csf",
+            "csf_encoding": CSF_ROW_BASE_ENCODING,
+            "rate_set": ",".join(rates_list),
+            "layer": "3",
+            "rank": "0",
+            "tp_size": "1",
+            "world_size": "1",
+            "num_experts": str(experts),
+            "global_intermediate": str(local),
+            "slice_begin": "0",
+            "slice_end": str(local),
+            "pair_mix_multiplier": str(PAIR_MIX_MULTIPLIER),
+            "pair_mix_increment": str(PAIR_MIX_INCREMENT),
+            "rate_assignment_sha256": "c" * 64,
+            "activation": "silu-cap10",
+            "boundary": "coupled-h512-h128-suh-svh-v1",
+            "experts_k2": "2",
+            "experts_p25": "2",
+            "experts_k3": "2",
+            "experts_k4": "2",
+        }
+        release = types.SimpleNamespace(per_expert=True, transform_sha256="c" * 64)
+        entry = types.SimpleNamespace(source_design_sha256="c" * 64)
+        return tensors, metadata, release, entry, experts, hidden, local, top_k
+
+    raise ValueError(f"unknown synthetic P8 test mode {mode!r}")
+
+
+def _run_strict_transient_cuda_case(mode: str) -> None:
+    """Exercise real b12x PreparedExperts + P8NativeTPMoE inside strict CoreStorage.transient() on cuda:0."""
+    import dataclasses
+    import gc
+
+    import torch
+    from b12x.moe._shared.p8.p8_coupled_scales import SCALE_NAMES
+    from b12x.moe.fused_moe.trellismx import prepare_trellismx_experts as b12x_prepare
+    from b12x.moe.fused_moe.trellismx_p8 import (
+        attach_trellismx_p8_runtime,
+        trellismx_p8_attachment,
+        verify_trellismx_p8_attachment,
+    )
+    from b12x.moe.fused_moe.trellismx_p8_runtime import (
+        GLM53_PER_EXPERT_SERVING_OPTIONS,
+        P8NativeTPMoE,
+        P8TensorSource,
+        in_tree_p8_backend,
+    )
+    from ignition.preparation.core_storage import CoreStorage
+
+    from hyperflare_recipes.components.tiered_moe.packer import persist_p8_runtime_fields
+    from hyperflare_recipes.components.weights import transient_storage_context
+    from hyperflare_recipes.recipes.glm53.trellismx import _persist_prepared_experts, attach_p8_runtime
+
+    host_payload, metadata, release, entry, experts, hidden, local, top_k = _build_synthetic_p8_case(mode)
+    device = torch.device("cuda", 0)
+    storage = CoreStorage(device=0)
+    retained: list[object] = []
+    try:
+        with storage:
+            with transient_storage_context(storage):
+                dev_payload = {name: tensor.to(device) for name, tensor in host_payload.items()}
+                prepared = b12x_prepare(
+                    dev_payload,
+                    metadata,
+                    num_experts=experts,
+                    hidden_size=hidden,
+                    intermediate_size=local,
+                    top_k=top_k,
+                    device=device,
+                )
+                if mode == "per_expert_csf_inline":
+                    cpu_names = (*SCALE_NAMES, "coupled_sign_draw_u8", "expert_rate_u8", "expert_slot_u16")
+                    rt_tensors = {
+                        **dev_payload,
+                        **{name: dev_payload[name].cpu() for name in cpu_names if name in dev_payload},
+                    }
+                    runtime = P8NativeTPMoE(
+                        P8TensorSource(rt_tensors, metadata),
+                        device=device,
+                        tp_rank=0,
+                        world_size=1,
+                        layer=3,
+                        topk=top_k,
+                        hidden=hidden,
+                        intermediate=local,
+                        swiglu_limit=SWIGLU_LIMIT,
+                        expected_design_sha256=entry.source_design_sha256,
+                        expected_transform_sha256=None,
+                        options=dataclasses.replace(GLM53_PER_EXPERT_SERVING_OPTIONS, csf_inline_scales=True),
+                    )
+                    del rt_tensors
+                    storage_map = persist_p8_runtime_fields(
+                        runtime, include_streams=True, return_storage_map=True
+                    )
+                    prepared = _persist_prepared_experts(
+                        prepared, runtime, device=device, storage_map=storage_map
+                    )
+                    retained.append(attach_trellismx_p8_runtime(prepared, runtime, backend=in_tree_p8_backend()))
+                    del runtime, storage_map
+                else:
+                    retained.append(attach_p8_runtime(
+                        prepared,
+                        release,
+                        entry,
+                        metadata,
+                        dev_payload,
+                        layer=3,
+                        rank=0,
+                        world_size=1,
+                        local_intermediate_size=local,
+                        device=device,
+                    ))
+                del prepared, dev_payload
+
+            attached = retained[0]
+            attachment = trellismx_p8_attachment(attached)
+            assert attachment is not None and attachment.live is True
+            attachment.check_record(attached._impl.representation.value)
+            attachment.check_runtime()
+            verify_trellismx_p8_attachment(attached)
+
+            arena = storage._persistent_arena
+            assert arena is not None and arena.used > 0
+            arena_start = arena.region.address
+            arena_end = arena_start + arena.used
+            cuda_tensors = [t for t in _collect_reachable_tensors(attached) if t.is_cuda]
+            assert cuda_tensors, "attached bundle must retain CUDA tensors in CoreStorage"
+            for tensor in cuda_tensors:
+                if tensor.nbytes == 0:
+                    continue
+                ptr = tensor.data_ptr()
+                assert arena_start <= ptr and ptr + tensor.nbytes <= arena_end, (
+                    f"retained CUDA tensor outside CoreStorage persistent arena: "
+                    f"{ptr:#x}+{tensor.nbytes} not in [{arena_start:#x}, {arena_end:#x})"
+                )
+            rt = attachment.runtime
+            assert rt.w13_dummy.untyped_storage().data_ptr() == rt.w13_stream.untyped_storage().data_ptr()
+            assert rt.w2_dummy.untyped_storage().data_ptr() == rt.w2_stream.untyped_storage().data_ptr()
+            if mode == "per_expert_csf_inline":
+                assert rt.w13_csf_payload is not None and rt.w2_csf_payload is not None
+                assert rt.w13_sfb.untyped_storage().data_ptr() == rt.w13_csf_payload.storage.untyped_storage().data_ptr()
+                assert rt.w2_sfb.untyped_storage().data_ptr() == rt.w2_csf_payload.storage.untyped_storage().data_ptr()
+            del cuda_tensors, rt, attachment, attached
+            retained.clear()
+    finally:
+        retained.clear()
+        gc.collect()
+        storage.close()
+
+
+def _cuda_unavailable() -> bool:
+    if os.environ.get("FLARE_RUN_CUDA_TESTS") != "1":
+        return True
+    import torch
+
+    return not torch.cuda.is_available()
+
+
+@pytest.mark.parametrize("csf_inline_scales", [False, True])
+def test_attach_p8_runtime_persists_per_expert_csf_end_to_end_cpu(monkeypatch, csf_inline_scales):
+    """Per-expert four-rate CSF sidecars persist every runtime and bundle tensor without transient leaks."""
+    import dataclasses
+
+    import torch
+    from b12x.moe.fused_moe.trellismx import prepare_trellismx_experts as b12x_prepare
+    from b12x.moe.fused_moe.trellismx_p8 import trellismx_p8_attachment, verify_trellismx_p8_attachment
+    from b12x.moe.fused_moe.trellismx_p8_runtime import GLM53_PER_EXPERT_SERVING_OPTIONS
+    from ignition.preparation import persistent as persistent_mod
+    from ignition.preparation import tensor_metadata as metadata_mod
+
+    from hyperflare_recipes.recipes.glm53 import trellismx as glm53_tmx
+
+    mode = "per_expert_csf_inline" if csf_inline_scales else "per_expert_csf"
+    tensors, metadata, release, entry, experts, hidden, local, top_k = _build_synthetic_p8_case(mode)
+    prepared = b12x_prepare(
+        tensors,
+        metadata,
+        num_experts=experts,
+        hidden_size=hidden,
+        intermediate_size=local,
+        top_k=top_k,
+        device=torch.device("cpu"),
+    )
+    opts = (
+        dataclasses.replace(GLM53_PER_EXPERT_SERVING_OPTIONS, csf_inline_scales=True)
+        if csf_inline_scales
+        else GLM53_PER_EXPERT_SERVING_OPTIONS
+    )
+    monkeypatch.setattr(glm53_tmx, "_p8_serving_options", lambda *, per_expert: opts)
+
+    transient_tensors = _collect_reachable_tensors((prepared, tensors))
+    transient_ptrs = {t.untyped_storage().data_ptr() for t in transient_tensors}
+    persisted_tensors = []
+    recorded_ptrs = set()
+
+    def fake_persistent_copy(tensor, *, alignment=256):
+        copied = tensor.clone()
+        persisted_tensors.append(copied)
+        return copied
+
+    monkeypatch.setattr(persistent_mod, "active_core_storage", lambda: object())
+    monkeypatch.setattr(persistent_mod, "persistent_copy", fake_persistent_copy)
+    monkeypatch.setattr(
+        metadata_mod,
+        "record_numeric_tensor",
+        lambda t: recorded_ptrs.add(t.untyped_storage().data_ptr()),
+    )
+
+    attached = glm53_tmx.attach_p8_runtime(
+        prepared,
+        release,
+        entry,
+        metadata,
+        tensors,
+        layer=3,
+        rank=0,
+        world_size=1,
+        local_intermediate_size=local,
+        device=torch.device("cpu"),
+    )
+    attachment = trellismx_p8_attachment(attached)
+    assert attachment is not None and attachment.live is True
+    runtime = attachment.runtime
+    # P8NativeTPMoE retains CPU-side scale_component validation tensors outside device storage.
+    exclude = {id(runtime.scale_component)} if runtime.scale_component is not None else set()
+    persisted_ptrs = {t.untyped_storage().data_ptr() for t in persisted_tensors}
+    retained_ptrs = {
+        t.untyped_storage().data_ptr() for t in _collect_reachable_tensors(attached, exclude_ids=exclude)
+    }
+
+    assert retained_ptrs, "attached per-expert bundle must retain persisted tensors"
+    assert retained_ptrs.isdisjoint(transient_ptrs), (
+        f"transient storage remained pinned on attached per-expert bundle: {retained_ptrs & transient_ptrs}"
+    )
+    assert retained_ptrs <= persisted_ptrs
+    assert recorded_ptrs == persisted_ptrs
+    del transient_tensors
+    attachment.check_record(attached._impl.representation.value)
+    attachment.check_runtime()
+    verify_trellismx_p8_attachment(attached)
+    assert runtime.w13_dummy.untyped_storage().data_ptr() == runtime.w13_stream.untyped_storage().data_ptr()
+    assert runtime.w2_dummy.untyped_storage().data_ptr() == runtime.w2_stream.untyped_storage().data_ptr()
+    if csf_inline_scales:
+        assert runtime.w13_csf_payload is not None and runtime.w2_csf_payload is not None
+        assert runtime.w13_sfb.untyped_storage().data_ptr() == runtime.w13_csf_payload.storage.untyped_storage().data_ptr()
+        assert runtime.w2_sfb.untyped_storage().data_ptr() == runtime.w2_csf_payload.storage.untyped_storage().data_ptr()
+    assert runtime.w13_scale_mx is runtime.w13_sfb
+    assert runtime.w2_scale_mx is runtime.w2_sfb
+
+
 def test_persist_p8_runtime_handles_inline_csf_and_skips_copies_without_core_storage(monkeypatch):
-    """Inline CSF payload storage persists when active_core_storage is set and skips copies when absent."""
+    """Shared persist_p8_runtime_fields persists CSF, dummy views without private builders, and 0-D scalars."""
     import dataclasses
 
     import torch
     from ignition.preparation import persistent as persistent_mod
     from ignition.preparation import tensor_metadata as metadata_mod
 
-    from hyperflare_recipes.recipes.glm53.trellismx import _persist_p8_runtime
+    from hyperflare_recipes.components.tiered_moe.packer import (
+        _view_persisted_storage,
+        persist_p8_runtime_fields,
+    )
 
     @dataclasses.dataclass(frozen=True)
     class FakeCsfPayload:
         storage: torch.Tensor
 
+    # 0-D scalar tensors must flatten before viewing as uint8 without raising RuntimeError.
+    scalar = torch.tensor(7, dtype=torch.int32)
+    scalar_view = _view_persisted_storage(scalar, scalar)
+    assert scalar_view is not None and scalar_view.shape == () and int(scalar_view.item()) == 7
+
     w13_storage = torch.arange(8, dtype=torch.int32)
     w2_storage = torch.arange(8, 16, dtype=torch.int32)
+    w13_stream = torch.arange(16, dtype=torch.int32)
+    w2_stream = torch.arange(16, 32, dtype=torch.int32)
+    # No _build_dummy_descriptors method on runtime: aliased dummy views must still rebind directly.
     runtime = types.SimpleNamespace(
-        w13_stream=torch.arange(4, dtype=torch.int32),
-        w2_stream=torch.arange(4, 8, dtype=torch.int32),
+        w13_stream=w13_stream,
+        w2_stream=w2_stream,
+        w13_dummy=w13_stream.reshape(-1).view(torch.uint8)[:32].reshape(2, 4, 4),
+        w2_dummy=w2_stream.reshape(-1).view(torch.uint8)[:32].reshape(2, 4, 4),
         w13_csf_payload=FakeCsfPayload(storage=w13_storage),
         w2_csf_payload=FakeCsfPayload(storage=w2_storage),
         w13_sfb=w13_storage.view(torch.int32).reshape(-1),
@@ -1268,14 +1616,21 @@ def test_persist_p8_runtime_handles_inline_csf_and_skips_copies_without_core_sto
     monkeypatch.setattr(persistent_mod, "active_core_storage", lambda: None)
     monkeypatch.setattr(persistent_mod, "persistent_copy", lambda t, **kw: copied_calls.append(t) or t.clone())
     monkeypatch.setattr(metadata_mod, "record_numeric_tensor", lambda t: recorded.append(t))
-    _persist_p8_runtime(runtime, device=torch.device("cpu"))
+    assert persist_p8_runtime_fields(runtime, include_streams=True) is None
     assert copied_calls == []
     assert len(recorded) == 5
 
-    # With active CoreStorage, inline CSF payload storage is copied and sfb/scale_mx rebind to it.
-    old_ptrs = {w13_storage.untyped_storage().data_ptr(), w2_storage.untyped_storage().data_ptr()}
+    # With active CoreStorage, inline CSF payload storage is copied, sfb/scale_mx rebind, and
+    # w13_dummy/w2_dummy rebind directly onto persisted streams without _build_dummy_descriptors.
+    old_ptrs = {
+        w13_storage.untyped_storage().data_ptr(),
+        w2_storage.untyped_storage().data_ptr(),
+        w13_stream.untyped_storage().data_ptr(),
+        w2_stream.untyped_storage().data_ptr(),
+    }
     monkeypatch.setattr(persistent_mod, "active_core_storage", lambda: object())
-    _persist_p8_runtime(runtime, device=torch.device("cpu"))
+    storage_map = persist_p8_runtime_fields(runtime, include_streams=True, return_storage_map=True)
+    assert isinstance(storage_map, dict)
     assert len(copied_calls) == 5
     assert runtime.w13_csf_payload.storage.untyped_storage().data_ptr() not in old_ptrs
     assert runtime.w2_csf_payload.storage.untyped_storage().data_ptr() not in old_ptrs
@@ -1283,6 +1638,45 @@ def test_persist_p8_runtime_handles_inline_csf_and_skips_copies_without_core_sto
     assert runtime.w2_sfb.untyped_storage().data_ptr() == runtime.w2_csf_payload.storage.untyped_storage().data_ptr()
     assert runtime.w13_scale_mx is runtime.w13_sfb
     assert runtime.w2_scale_mx is runtime.w2_sfb
+    assert runtime.w13_dummy.untyped_storage().data_ptr() == runtime.w13_stream.untyped_storage().data_ptr()
+    assert runtime.w2_dummy.untyped_storage().data_ptr() == runtime.w2_stream.untyped_storage().data_ptr()
+    assert runtime.w13_dummy.shape == (2, 4, 4) and runtime.w2_dummy.shape == (2, 4, 4)
+
+    # Unaliased dummy descriptors without _build_dummy_descriptors are copied into persistent storage.
+    unaliased_dummy_w13 = torch.arange(32, dtype=torch.uint8).reshape(2, 4, 4)
+    unaliased_dummy_w2 = torch.arange(32, 64, dtype=torch.uint8).reshape(2, 4, 4)
+    old_dummy_ptrs = {
+        unaliased_dummy_w13.untyped_storage().data_ptr(),
+        unaliased_dummy_w2.untyped_storage().data_ptr(),
+    }
+    unaliased_rt = types.SimpleNamespace(
+        w13_stream=torch.arange(16, dtype=torch.int32),
+        w2_stream=torch.arange(16, dtype=torch.int32),
+        w13_dummy=unaliased_dummy_w13,
+        w2_dummy=unaliased_dummy_w2,
+    )
+    persist_p8_runtime_fields(unaliased_rt, include_streams=True)
+    assert unaliased_rt.w13_dummy.untyped_storage().data_ptr() not in old_dummy_ptrs
+    assert unaliased_rt.w2_dummy.untyped_storage().data_ptr() not in old_dummy_ptrs
+    assert torch.equal(unaliased_rt.w13_dummy, unaliased_dummy_w13)
+    assert torch.equal(unaliased_rt.w2_dummy, unaliased_dummy_w2)
+
+
+@pytest.mark.skipif(_cuda_unavailable(), reason="explicit CUDA assignment required")
+@pytest.mark.parametrize("mode", ["uniform_k4", "per_expert_csf", "per_expert_csf_inline"])
+def test_glm53_trellismx_attach_p8_runtime_exits_strict_transient_cuda(mode):
+    """Real b12x PreparedExperts + P8NativeTPMoE exit strict CoreStorage.transient() cleanly on CUDA."""
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parents[2]
+    env = dict(os.environ)
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{existing}" if existing else str(repo_root)
+    script = (
+        "from tests.recipes.test_glm53_trellismx import _run_strict_transient_cuda_case; "
+        f"_run_strict_transient_cuda_case({mode!r})"
+    )
+    subprocess.run([sys.executable, "-c", script], cwd=str(repo_root), env=env, check=True, timeout=180)
 
 
 def test_detection_hashes_the_manifest_bytes_it_parsed(build, manifest, monkeypatch):

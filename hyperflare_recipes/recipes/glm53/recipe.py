@@ -35,13 +35,17 @@ from ignition.parameters import (
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_recipes.components.trellismx_release import (
-    TRELLISMX_OVERLAY,
-    TRELLISMX_PER_EXPERT_OVERLAY,
     expected_per_expert_sidecars,
     require_trellismx_mtp_support,
     trellismx_files_present,
     validate_manifest_files_inventory,
     validate_per_expert_trellismx_manifest,
+)
+from .trellismx import (
+    MTP_LAYER,
+    ROUTED_LAYERS,
+    TRELLISMX_OVERLAY,
+    TRELLISMX_PER_EXPERT_OVERLAY,
 )
 from hyperflare_recipes.parameters import (
     ContextParallelParameters,
@@ -284,7 +288,11 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
     # reaches the command line at every rank count; a rank that fails during preparation prints a traceback.
     overlay = getattr(plan.checkpoint, "overlay", None)
     if method == "mtp":
-        require_trellismx_mtp_support(overlay is not TRELLISMX_PER_EXPERT_OVERLAY, plan.checkpoint.alias)
+        require_trellismx_mtp_support(
+            overlay is not TRELLISMX_PER_EXPERT_OVERLAY,
+            plan.checkpoint.alias,
+            mtp_layer=MTP_LAYER,
+        )
     from ignition.preparation.checkpoint import checkpoint_assets_root
 
     resolved_snapshot = Path(snapshot).resolve()
@@ -351,14 +359,16 @@ def inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint |
         raise UsageError(f"{metadata}: {error}") from error
     sidecar_bytes = int(manifest["total_sidecar_bytes"])
     if Path(replacement.repository).is_absolute() and not trellismx_files_present(
-        metadata, expected_total_bytes=sidecar_bytes
+        metadata, expected_total_bytes=sidecar_bytes, layers=ROUTED_LAYERS
     ):
         raise UsageError(
             f"{metadata} lacks the complete 168-file per-expert TrellisMX sidecar set matching manifest total_sidecar_bytes"
         )
     if "files" in manifest:
         try:
-            listed_bytes = validate_manifest_files_inventory(manifest, expected_per_expert_sidecars())
+            listed_bytes = validate_manifest_files_inventory(
+                manifest, expected_per_expert_sidecars(ROUTED_LAYERS)
+            )
         except ValueError as error:
             raise UsageError(f"{metadata}: {error}") from error
         if listed_bytes != sidecar_bytes:

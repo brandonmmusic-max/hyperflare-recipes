@@ -42,6 +42,7 @@ from typing import TYPE_CHECKING
 from hyperflare_recipes.components.trellismx_release import (
     CARRIER_DIRECTORY, MANIFEST_NAME, MANIFEST_SCHEMA, PER_EXPERT_MANIFEST_SCHEMA,
     PER_EXPERT_SCALE_STORAGES, TRANSFORM_PATH, parse_trellismx_allocation, sidecar_path,
+    trellismx_overlay, trellismx_per_expert_overlay,
     validate_per_expert_trellismx_manifest, validate_trellismx_manifest,
 )
 
@@ -69,7 +70,10 @@ WORLD_SIZE = 4
 BITS = 4
 FIRST_ROUTED_LAYER = 3
 LAST_MAIN_ROUTED_LAYER = 44
+ROUTED_LAYERS = tuple(range(FIRST_ROUTED_LAYER, LAST_MAIN_ROUTED_LAYER + 1))
 MTP_LAYER = 45
+TRELLISMX_OVERLAY = trellismx_overlay()
+TRELLISMX_PER_EXPERT_OVERLAY = trellismx_per_expert_overlay()
 SLOT_CHANNELS = 32
 # GLM-5.3's SwiGLU clamp. The sidecars were encoded for exactly this activation
 # (contract ``activation: silu-cap10``), so preparation accepts no other value.
@@ -926,141 +930,6 @@ def attach_p8(prepared, runtime):
     return attach_trellismx_p8_runtime(prepared, runtime, backend=in_tree_p8_backend())
 
 
-_P8_RUNTIME_PERSISTENT_ATTRS = (
-    "scale_component_packed",
-    "ones",
-    "expert_rate",
-    "w13_expert_base",
-    "w2_expert_base",
-    "w13_expert_base_upload",
-    "sentinel",
-    "zero_lut",
-    "zero_rotation",
-)
-
-
-def _tensor_storage_key(tensor):
-    return (
-        tensor.untyped_storage().data_ptr(),
-        tensor.storage_offset(),
-        tuple(tensor.shape),
-        tuple(tensor.stride()),
-        tensor.dtype,
-        tensor.device,
-    )
-
-
-def _view_persisted_storage(base, tensor):
-    """Return a view of ``base`` matching ``tensor``'s byte offset, dtype, and shape when exact."""
-    import torch
-
-    if not tensor.is_contiguous():
-        return None
-    byte_offset = tensor.storage_offset() * tensor.element_size()
-    byte_end = byte_offset + tensor.nbytes
-    if byte_offset < 0 or byte_end > base.nbytes:
-        return None
-    return base.view(torch.uint8).reshape(-1)[byte_offset:byte_end].view(tensor.dtype).reshape(tensor.shape)
-
-
-def _persist_p8_runtime(runtime, *, device) -> dict[int, "torch.Tensor"]:
-    """Copy retained P8 runtime tensors into persistent CoreStorage and record numeric metadata.
-
-    When ModelWeights.load runs inside strict CoreStorage.transient(), P8NativeTPMoE allocates
-    its streams, repacked scales, lookup tables, and constants in the transient pool. Copying
-    them through persistent_copy before attachment leaves zero runtime allocations pinned in
-    the transient pool on scope exit while preserving aliased storage identities.
-
-    Returns a mapping from replaced full-storage ``data_ptr()`` values to their persisted
-    backing tensors so ``_persist_prepared_experts`` can rebind in-place bundle views
-    (``w13``, ``w2``, ``w13_scale``, ``w2_scale``) onto the same persistent storage without
-    duplication or breaking b12x's ``_same_extent`` check.
-    """
-    import dataclasses
-    import torch
-
-    from ignition.preparation.persistent import active_core_storage, persistent_copy
-    from ignition.preparation.tensor_metadata import record_numeric_tensor
-
-    device_type = torch.device(device).type
-    persist = active_core_storage() is not None
-    moved: dict[tuple, torch.Tensor] = {}
-    storage_map: dict[int, torch.Tensor] = {}
-
-    def _move(tensor):
-        if not persist or not isinstance(tensor, torch.Tensor) or tensor.device.type != device_type:
-            return tensor
-        key = _tensor_storage_key(tensor)
-        copied = moved.get(key)
-        if copied is None:
-            old_storage = tensor.untyped_storage()
-            base = storage_map.get(old_storage.data_ptr())
-            if base is not None:
-                copied = _view_persisted_storage(base, tensor)
-            if copied is None:
-                copied = persistent_copy(tensor)
-                if (
-                    tensor.storage_offset() == 0
-                    and tensor.is_contiguous()
-                    and tensor.nbytes == old_storage.nbytes()
-                ):
-                    storage_map[old_storage.data_ptr()] = copied
-            moved[key] = copied
-        return copied
-
-    streams_moved = False
-    for attr in ("w13_stream", "w2_stream"):
-        tensor = getattr(runtime, attr, None)
-        if isinstance(tensor, torch.Tensor):
-            moved_tensor = _move(tensor)
-            if moved_tensor is not tensor:
-                setattr(runtime, attr, moved_tensor)
-                streams_moved = True
-            record_numeric_tensor(moved_tensor)
-    if streams_moved and hasattr(runtime, "_build_dummy_descriptors"):
-        runtime.w13_dummy, runtime.w2_dummy = runtime._build_dummy_descriptors(
-            runtime.w13_stream, runtime.w2_stream
-        )
-
-    has_csf_payload = (
-        getattr(runtime, "w13_csf_payload", None) is not None
-        or getattr(runtime, "w2_csf_payload", None) is not None
-    )
-    if has_csf_payload:
-        for payload_attr, sfb_attr, scale_attr in (
-            ("w13_csf_payload", "w13_sfb", "w13_scale_mx"),
-            ("w2_csf_payload", "w2_sfb", "w2_scale_mx"),
-        ):
-            payload = getattr(runtime, payload_attr, None)
-            if payload is not None:
-                storage = _move(payload.storage)
-                if storage is not payload.storage:
-                    setattr(runtime, payload_attr, dataclasses.replace(payload, storage=storage))
-                    sfb = storage.view(torch.int32).reshape(-1)
-                    setattr(runtime, sfb_attr, sfb)
-                    setattr(runtime, scale_attr, sfb)
-                sfb = getattr(runtime, sfb_attr, None)
-                if isinstance(sfb, torch.Tensor):
-                    record_numeric_tensor(sfb)
-    else:
-        for attr in ("w13_sfb", "w2_sfb", "w13_scale_mx", "w2_scale_mx"):
-            tensor = getattr(runtime, attr, None)
-            if isinstance(tensor, torch.Tensor):
-                moved_tensor = _move(tensor)
-                if moved_tensor is not tensor:
-                    setattr(runtime, attr, moved_tensor)
-                record_numeric_tensor(moved_tensor)
-
-    for attr in _P8_RUNTIME_PERSISTENT_ATTRS:
-        tensor = getattr(runtime, attr, None)
-        if isinstance(tensor, torch.Tensor):
-            moved_tensor = _move(tensor)
-            if moved_tensor is not tensor:
-                setattr(runtime, attr, moved_tensor)
-            record_numeric_tensor(moved_tensor)
-    return storage_map
-
-
 def _adopted_record_tensors(runtime) -> set[str]:
     """Return record tensor names that attach_trellismx_p8_runtime replaces with runtime storage."""
     adopted = {"w13_sfb", "w2_sfb"}
@@ -1090,6 +959,10 @@ def _persist_prepared_experts(prepared, runtime, *, device, storage_map: dict[in
     import torch
     from b12x.moe.fused_moe.trellismx_p8 import _record, _with_record
 
+    from hyperflare_recipes.components.tiered_moe.packer import (
+        _tensor_storage_key,
+        _view_persisted_storage,
+    )
     from ignition.preparation.persistent import active_core_storage, persistent_copy
     from ignition.preparation.tensor_metadata import record_numeric_tensor
 
@@ -1167,10 +1040,12 @@ def attach_p8_runtime(prepared, release: TrellisMxRelease, entry: TrellisMxSidec
     """
     import torch
 
+    from hyperflare_recipes.components.tiered_moe.packer import persist_p8_runtime_fields
+
     device = torch.device(device)
     runtime = p8_runtime(release, entry, metadata, payload, layer=layer, rank=rank, world_size=world_size,
                          local_intermediate_size=local_intermediate_size, device=device)
-    storage_map = _persist_p8_runtime(runtime, device=device)
+    storage_map = persist_p8_runtime_fields(runtime, include_streams=True, return_storage_map=True)
     prepared = _persist_prepared_experts(prepared, runtime, device=device, storage_map=storage_map)
     return attach_p8(prepared, runtime)
 
@@ -1222,9 +1097,10 @@ def p8_attachments(weights) -> dict[str, list]:
 
 
 __all__ = [
-    "BITS", "CHECKPOINT_ID", "FIRST_ROUTED_LAYER", "GLOBAL_INTERMEDIATE", "HIDDEN_SIZE", "MANIFEST_NAME",
-    "MANIFEST_SCHEMA", "MTP_LAYER", "NUM_EXPERTS", "SIDECAR_SCHEMA",
-    "SWIGLU_LIMIT", "TOP_K", "TrellisMxRelease", "TrellisMxSidecar", "WORLD_SIZE", "agree_on_release", "attach_p8",
+    "BITS", "CHECKPOINT_ID", "FIRST_ROUTED_LAYER", "GLOBAL_INTERMEDIATE", "HIDDEN_SIZE", "LAST_MAIN_ROUTED_LAYER",
+    "MANIFEST_NAME", "MANIFEST_SCHEMA", "MTP_LAYER", "NUM_EXPERTS", "ROUTED_LAYERS", "SIDECAR_SCHEMA",
+    "SWIGLU_LIMIT", "TOP_K", "TRELLISMX_OVERLAY", "TRELLISMX_PER_EXPERT_OVERLAY", "TrellisMxRelease",
+    "TrellisMxSidecar", "WORLD_SIZE", "agree_on_release", "attach_p8",
     "attach_p8_runtime", "expected_tensor_shapes", "is_trellismx_overlay",
     "load_trellis_experts", "p8_attachments", "p8_runtime", "p8_settings", "prepare_trellismx_experts",
     "sidecar_header", "validate_sidecar_metadata", "validate_sidecar_tensors",

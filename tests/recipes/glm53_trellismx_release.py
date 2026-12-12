@@ -15,7 +15,8 @@ from pathlib import Path
 import pytest
 from ignition.preparation.checkpoint import checkpoint_assets_root, read_overlay_manifest
 
-from hyperflare_recipes.components.trellismx_release import CARRIER_DIRECTORY, TRELLISMX_OVERLAY
+from hyperflare_recipes.components.trellismx_release import CARRIER_DIRECTORY
+from hyperflare_recipes.recipes.glm53.trellismx import TRELLISMX_OVERLAY
 
 VARIABLE = "FLARE_TRELLISMX_RELEASE"
 
