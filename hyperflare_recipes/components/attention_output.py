@@ -7,9 +7,17 @@ import torch
 from b12x.gemm import wo_projection
 from b12x.preparation import PreparedCall
 
+from hyperflare_recipes.fixtures.resources import candidate_inputs
 from ignition.preparation.scratch import planned_scratch, prime_owners
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare, register_finalizer
+
+
+class _BenchmarkFixture:
+    __slots__ = ("items", "__weakref__")
+
+    def __init__(self, *items):
+        self.items = items
 
 
 class PreparedGroupedOutputProjection:
@@ -92,18 +100,27 @@ class PreparedGroupedOutputProjection:
                     output=out, produce=produce,
                     owners=(*owners, weights, *prime_owners(workspace, scratch, *prime)))
 
-            def benchmark(state):
+            def _make_prequant_fixture():
                 generator = torch.Generator(device=device).manual_seed(4121)
                 val_shape, sr_shape, sm_shape = wo_projection.input_storage_shapes(
                     tokens, weights.groups, weights.group_width)
-                seed_vals = (torch.randn(val_shape, device=device, generator=generator) * 16).to(torch.float8_e4m3fn)
+                seed_vals = (
+                    torch.randn(val_shape, dtype=torch.bfloat16, device=device, generator=generator) * 16
+                ).to(torch.float8_e4m3fn)
                 vals = torch.empty_like(seed_vals)
                 sr = torch.full(sr_shape, 120, dtype=torch.uint8, device=device)
                 sm = torch.full(sm_shape, 120, dtype=torch.uint8, device=device)
                 rows = wo_projection.input_rows_from_bases(vals, sr, sm, groups=weights.groups)
                 out = torch.empty_like(output)
+                return _BenchmarkFixture(vals, sr, sm, seed_vals, rows, out)
+
+            prequant_fixture = candidate_inputs(_make_prequant_fixture, session=session)
+
+            def benchmark(state):
+                holder = prequant_fixture()
+                vals, sr, sm, seed_vals, rows, out = holder.items
                 return call(state, rows, out, produce=lambda: vals.copy_(seed_vals),
-                    owners=(vals, sr, sm, seed_vals, rows, out))
+                    owners=(holder,))
 
             declare(session, (self.plan.request(name=name,
                 prepare_call=lambda state: call(state, x_q, output, prime=(x_q,)),
@@ -117,15 +134,22 @@ class PreparedGroupedOutputProjection:
                 return PreparedCall(run=lambda: state.run_inv_rope(binding), output=out, produce=produce,
                     owners=(*owners, weights, *prime_owners(workspace, scratch, binding)))
 
-            def benchmark(state):
+            def _make_inv_rope_fixture():
                 generator = torch.Generator(device=source.device).manual_seed(4121)
                 seed = torch.randn(source.shape, dtype=source.dtype, device=source.device, generator=generator) * .125
                 values, out = torch.empty_like(source), torch.empty_like(output)
                 pos = torch.arange(source.shape[0], dtype=positions.dtype, device=source.device)
                 cs = torch.zeros(cos_sin_cache.shape, dtype=cos_sin_cache.dtype, device=source.device)
                 cs[:, :self.rope_dim // 2].fill_(1.0)
+                return _BenchmarkFixture(values, out, seed, pos, cs)
+
+            inv_rope_fixture = candidate_inputs(_make_inv_rope_fixture, session=session)
+
+            def benchmark(state):
+                holder = inv_rope_fixture()
+                values, out, seed, pos, cs = holder.items
                 return call(state, values, pos, cs, out, produce=lambda: values.copy_(seed),
-                    owners=(values, out, seed, pos, cs))
+                    owners=(holder,))
 
             declare(session, (self.plan.request(name=name,
                 prepare_call=lambda state: call(state, source, positions, cos_sin_cache, output),
@@ -140,12 +164,19 @@ class PreparedGroupedOutputProjection:
                 return PreparedCall(run=lambda: state.run(binding), output=out, produce=produce,
                     owners=(*owners, weights, *prime_owners(workspace, scratch, binding)))
 
-            def benchmark(state):
+            def _make_plain_fixture():
                 generator = torch.Generator(device=plain_source.device).manual_seed(4121)
                 seed = torch.randn(plain_source.shape, dtype=plain_source.dtype,
                                    device=plain_source.device, generator=generator) * .125
                 values, out = torch.empty_like(plain_source), torch.empty_like(output)
-                return call(state, values, out, produce=lambda: values.copy_(seed), owners=(values, out, seed))
+                return _BenchmarkFixture(values, out, seed)
+
+            plain_fixture = candidate_inputs(_make_plain_fixture, session=session)
+
+            def benchmark(state):
+                holder = plain_fixture()
+                values, out, seed = holder.items
+                return call(state, values, out, produce=lambda: values.copy_(seed), owners=(holder,))
 
             declare(session, (self.plan.request(name=name,
                 prepare_call=lambda state: call(state, plain_source, output), benchmark_call=benchmark),))
