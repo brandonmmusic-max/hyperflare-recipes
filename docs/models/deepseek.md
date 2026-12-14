@@ -7,10 +7,11 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
 `add_generation_prompt=false`). DeepSeek V4.1 also accepts integer scores
 `1..=100` in `reasoning_effort` (prompt hint, not a token budget).
 
-## `deepseek41` (`deepseek-v4.1-flash`)
+## `deepseek41` (`deepseek-v4.1-flash`, `deepseek-v4.1-flash-1214`)
 
-- **Checkpoint and topology:** `deepseek-ai/DeepSeek-V4.1-Flash-1017` (475.2 GiB
-  stored / 285.5 GiB device, 1,048,576-token context, 128-token logical pages,
+- **Checkpoints and topology:** `deepseek-ai/DeepSeek-V4.1-Flash-1017` and
+  `deepseek-ai/DeepSeek-V4.1-Flash-1214` (475.2 GiB stored / 285.5 GiB device,
+  1,048,576-token context, 128-token logical pages,
   `SamplingDefaults(temperature=1.0, top_p=1.0, top_k=-1)`). Supports TP3, TP4,
   TP6 (plus TP1 and TP2 with `--enable-offload`, and explicit SM103 TP1). When a
   snapshot-local TrellisMX sidecar (`trellismx_tp{W}/` or canonical

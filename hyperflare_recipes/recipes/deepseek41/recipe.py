@@ -503,7 +503,9 @@ RECIPE = Recipe(
             _rank_costs_table(2_847_232), draft_bytes=8_847_248_264, label="DFly2", mixed_prefill=False,
         ),
     }),
-    # Recommended sampling, including top-p 1.0: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017#minimal-inference.
+    # Recommended sampling, including top-p 1.0:
+    # https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017#minimal-inference and
+    # https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214#minimal-inference.
     # Repetition-penalty bounds enable measured use over prompt + output, matching vLLM/HF semantics.
     sampling_defaults=SamplingDefaults(
         temperature=1., top_p=1., top_k=-1,
@@ -514,6 +516,17 @@ RECIPE = Recipe(
             alias="deepseek-v4.1-flash",
             repository="deepseek-ai/DeepSeek-V4.1-Flash-1017",
             revision="1bae0e1088993b9b82de08f59de5be5a34e42170",
+            architecture="DeepseekV41ForCausalLM",
+            stored_bytes=510_286_023_000,
+            device_bytes=306_557_453_640,
+            draft_bytes=7_932_874_632,
+            # Estimate half of backbone scale bytes saved; retain the full draft budget.
+            scale_compressed_device_bytes={"csf": 298_063_988_040},
+        ),
+        Checkpoint(
+            alias="deepseek-v4.1-flash-1214",
+            repository="deepseek-ai/DeepSeek-V4.1-Flash-1214",
+            revision="8108c1f477ea07125394e8be834696f6f9b13cfe",
             architecture="DeepseekV41ForCausalLM",
             stored_bytes=510_286_023_000,
             device_bytes=306_557_453_640,
