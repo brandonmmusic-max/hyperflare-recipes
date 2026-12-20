@@ -693,6 +693,20 @@
     `flare run` serving; see `docs/models/mistral.md`. Close once each
     remaining topology passes core export and native serving parity checks.
 
+[ ] Qualify Mistral 5 LocalSpark MTP (`--mtp-overlay` and `--mtp-local-window`)
+    across remaining topologies and public-checkpoint-only configurations:
+    single-host SM120 TP1 and TP4 (`--no-context-parallel` for `GlobalKVTap`)
+    on `nemochonk-nano`, public-checkpoint-only `--mtp-local-window` serving
+    without an external overlay (both replicated KV and DCP-enabled TP2/TP4),
+    `nemochonk-flash` `--mtp-local-window`, cross-node RoCE TP, SM103/SM121
+    execution, and DCP-aware sharded-KV `GlobalKVTap` if needed on TP > 1
+    without `--no-context-parallel`. Single-host SM120 TP2 replicated-KV
+    (`--no-context-parallel`) `nemochonk-nano` export and live `flare run`
+    serving with external `GlobalKVTap` overlays (full sparse MQA and
+    `--mtp-local-window 256`) are qualified; see `docs/models/mistral.md`.
+    Close once each remaining configuration passes core export and native
+    serving parity checks.
+
 [ ] Complete `qwen35_dense` (`qwen3.5-4b`, `qwen3.5-9b`, and unregistered
     4B/9B dense replacement checkpoints) `ignition export` and native
     `flare run` qualification on SM121 and SM103 GPUs (SM120 TP1 BF16 and

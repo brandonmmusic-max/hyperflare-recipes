@@ -124,10 +124,16 @@ def continuation_layout(
     speculative_tokens: int = 0,
     include_mtp: bool = False,
     mtp_trailing_pages: bool = False,
+    include_donor_indices: bool = False,
+    mtp_local_window: int | None = None,
 ) -> StateLayout:
     """Build the 256-byte-aligned continuation row layout for GDP state and boundary pages."""
     if type(speculative_tokens) is not int or speculative_tokens < 0:
         raise ValueError(f"speculative_tokens must be a nonnegative integer, got {speculative_tokens!r}")
+    if mtp_local_window is not None and (type(mtp_local_window) is not int or mtp_local_window <= 0):
+        raise ValueError(f"mtp_local_window must be a positive integer or None, got {mtp_local_window!r}")
+    if mtp_local_window is not None and not include_mtp:
+        raise ValueError("mtp_local_window requires include_mtp=True")
     if shard is not None:
         config.validate_shard(shard)
     if include_mtp and config.mtp is None:
@@ -138,6 +144,7 @@ def continuation_layout(
     conv_channels = config.gdp.conv_dim // world
     conv_width = config.gdp.conv_kernel_size - 1 + speculative_tokens
 
+    include_mtp_pages = bool(include_mtp and mtp_local_window is None)
     regions: list[tuple[str, tuple[int, ...], torch.dtype]] = []
     for block in config.blocks:
         if block.is_gdp:
@@ -151,9 +158,14 @@ def continuation_layout(
                     torch.float32,
                 )
             )
-    for name, shape in page_specs(config, shard, include_mtp=include_mtp):
+    for name, shape in page_specs(config, shard, include_mtp=include_mtp_pages):
         region_shape = (2, *shape) if (mtp_trailing_pages and name.startswith("mtp.")) else shape
         regions.append((name, region_shape, torch.uint8))
+    if include_donor_indices:
+        regions.append(("donor_selected_positions", (config.dsa.topk,), torch.int32))
+    if mtp_local_window is not None:
+        regions.append(("local_mtp_k", (mtp_local_window, config.head_dim), torch.bfloat16))
+        regions.append(("local_mtp_v", (mtp_local_window, config.head_dim), torch.bfloat16))
     regions.append(("last_hidden", (config.dim,), torch.bfloat16))
     regions.append(("consumed_tokens", (1,), torch.int64))
     return StateLayout.from_specs(regions)
@@ -191,6 +203,8 @@ class Mistral5StatePool(PagedStateStorage):
     include_mtp: bool
     mtp_trailing_pages: bool = False
     page_tokens: int = PAGE_TOKENS
+    include_donor_indices: bool = False
+    mtp_local_window: int | None = None
 
     @classmethod
     def for_model(
@@ -205,19 +219,24 @@ class Mistral5StatePool(PagedStateStorage):
         include_mtp: bool = False,
         mtp_trailing_pages: bool = False,
         page_tokens: int = PAGE_TOKENS,
+        include_donor_indices: bool = False,
+        mtp_local_window: int | None = None,
         **kwargs,
     ) -> Mistral5StatePool:
         """Allocate continuation rows and KV/indexer pages for ``config``."""
         if type(page_tokens) is not int or page_tokens <= 0 or page_tokens % PAGE_TOKENS != 0:
             raise ValueError(f"Mistral5StatePool page_tokens must be a positive multiple of {PAGE_TOKENS}, got {page_tokens!r}")
+        include_mtp_pages = bool(include_mtp and mtp_local_window is None)
         layout = continuation_layout(
             config,
             shard,
             speculative_tokens=speculative_tokens,
             include_mtp=include_mtp,
-            mtp_trailing_pages=mtp_trailing_pages,
+            mtp_trailing_pages=mtp_trailing_pages and include_mtp_pages,
+            include_donor_indices=include_donor_indices,
+            mtp_local_window=mtp_local_window,
         )
-        specs = tuple(page_specs(config, shard, include_mtp=include_mtp))
+        specs = tuple(page_specs(config, shard, include_mtp=include_mtp_pages))
         backing = PagedStateStorage.allocate(layout, specs, slots, pages, device, **kwargs)
         return cls(
             backing=backing.backing,
@@ -228,9 +247,11 @@ class Mistral5StatePool(PagedStateStorage):
             config=config,
             shard=shard,
             speculative_tokens=speculative_tokens,
-            include_mtp=include_mtp,
-            mtp_trailing_pages=bool(mtp_trailing_pages),
+            include_mtp=include_mtp_pages,
+            mtp_trailing_pages=bool(mtp_trailing_pages and include_mtp_pages),
             page_tokens=page_tokens,
+            include_donor_indices=bool(include_donor_indices),
+            mtp_local_window=mtp_local_window,
         )
 
     def target_partial_pages(self) -> tuple[tuple[str, torch.Tensor], ...]:
@@ -257,6 +278,19 @@ class Mistral5StatePool(PagedStateStorage):
     @property
     def consumed_tokens(self) -> torch.Tensor:
         return self.region("consumed_tokens")
+
+    @property
+    def donor_selected_positions(self) -> torch.Tensor:
+        if not self.include_donor_indices:
+            raise ValueError(
+                "donor_selected_positions requires a Mistral5StatePool allocated with include_donor_indices=True"
+            )
+        return self.region("donor_selected_positions")
+
+    def local_mtp_kv(self) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.mtp_local_window is None:
+            raise ValueError("local_mtp_kv requires a Mistral5StatePool allocated with mtp_local_window")
+        return self.region("local_mtp_k"), self.region("local_mtp_v")
 
     def gdp(self, block_idx: int) -> GDPState:
         """Return convolution and recurrent state views for GDP block ``block_idx``."""
