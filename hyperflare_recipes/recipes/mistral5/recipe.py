@@ -61,7 +61,6 @@ _GLOBAL_KV_TAP_BYTES = 7_353_408
 # Replicated per-rank bytes of the MTP DSA lightning indexer omitted when --mtp-local-window is active.
 _NANO_MTP_DSA_INDEXER_BYTES = 2_494_976
 _FLASH_MTP_DSA_INDEXER_BYTES = 13_089_280
-_MTP_DSA_INDEXER_BYTES = _NANO_MTP_DSA_INDEXER_BYTES
 # Per-continuation-row bytes for 2,048 int32 donor top-K logical positions (256-byte aligned).
 _DONOR_INDICES_ROW_BYTES = 8_192
 # Per-continuation-row bytes of the two trailing shifted 64-token MTP KV + index pages replaced by --mtp-local-window.
@@ -310,6 +309,7 @@ def _local_mtp_ring_row_bytes(window: int) -> int:
 _MAX_SAFETENSORS_HEADER_BYTES = 64 << 20
 _OVERLAY_CACHE_MAX_ENTRIES = 64
 _OVERLAY_GKV_CACHE: dict[tuple[str, int, int], bool] = {}
+_OVERLAY_MTP_EXPERTS_CACHE: dict[tuple[str, int, int], bool] = {}
 _OVERLAY_SHA256_CACHE: dict[tuple[str, int, int], str] = {}
 
 
@@ -324,6 +324,24 @@ def _overlay_stat_key(path: str | Path) -> tuple[Path, tuple[str, int, int]] | N
     return resolved, (str(resolved), st.st_size, st.st_mtime_ns)
 
 
+def _read_safetensors_header(resolved: Path) -> dict[str, Any] | None:
+    try:
+        with resolved.open("rb") as handle:
+            raw_len = handle.read(8)
+            if len(raw_len) != 8:
+                return None
+            (header_len,) = struct.unpack("<Q", raw_len)
+            if header_len == 0 or header_len > _MAX_SAFETENSORS_HEADER_BYTES:
+                return None
+            raw_header = handle.read(header_len)
+            if len(raw_header) != header_len:
+                return None
+            header = json.loads(raw_header.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, struct.error):
+        return None
+    return header if isinstance(header, dict) else None
+
+
 def _overlay_has_global_kv_tap(path: str | Path | None) -> bool:
     """Return True when a safetensors MTP overlay header declares GlobalKVTap tensors."""
     if path is None:
@@ -335,27 +353,35 @@ def _overlay_has_global_kv_tap(path: str | Path | None) -> bool:
     cached = _OVERLAY_GKV_CACHE.get(cache_key)
     if cached is not None:
         return cached
-    try:
-        with resolved.open("rb") as handle:
-            raw_len = handle.read(8)
-            if len(raw_len) != 8:
-                return False
-            (header_len,) = struct.unpack("<Q", raw_len)
-            if header_len == 0 or header_len > _MAX_SAFETENSORS_HEADER_BYTES:
-                return False
-            raw_header = handle.read(header_len)
-            if len(raw_header) != header_len:
-                return False
-            header = json.loads(raw_header.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, struct.error):
-        return False
-    if not isinstance(header, dict):
+    header = _read_safetensors_header(resolved)
+    if header is None:
         return False
     has_gkv = any(key != "__metadata__" and key.startswith("mtp_layers.0.global_kv_tap.") for key in header)
     if len(_OVERLAY_GKV_CACHE) >= _OVERLAY_CACHE_MAX_ENTRIES:
         _OVERLAY_GKV_CACHE.clear()
     _OVERLAY_GKV_CACHE[cache_key] = has_gkv
     return has_gkv
+
+
+def _overlay_has_mtp_experts(path: str | Path | None) -> bool:
+    """Return True when a safetensors MTP overlay header overrides routed MTP experts."""
+    if path is None:
+        return False
+    stat_info = _overlay_stat_key(path)
+    if stat_info is None:
+        return False
+    resolved, cache_key = stat_info
+    cached = _OVERLAY_MTP_EXPERTS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    header = _read_safetensors_header(resolved)
+    if header is None:
+        return False
+    has_experts = any(key != "__metadata__" and key.startswith("mtp_layers.0.experts.") for key in header)
+    if len(_OVERLAY_MTP_EXPERTS_CACHE) >= _OVERLAY_CACHE_MAX_ENTRIES:
+        _OVERLAY_MTP_EXPERTS_CACHE.clear()
+    _OVERLAY_MTP_EXPERTS_CACHE[cache_key] = has_experts
+    return has_experts
 
 
 def _overlay_sha256(path: str | Path) -> str:

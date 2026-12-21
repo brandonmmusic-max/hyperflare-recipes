@@ -467,6 +467,7 @@ class Mistral5Weights:
             include_mtp=include_mtp,
             host_allocator=host_allocator,
             mtp_overlay=mtp_overlay,
+            load_mtp_indexer=load_mtp_indexer,
             progress=progress,
         ) as loader:
             embedding = loader.load_embeddings()
@@ -624,6 +625,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
         validate_scales: bool = True,
         host_allocator: HostWeightAllocator | None = None,
         mtp_overlay: str | Path | None = None,
+        load_mtp_indexer: bool = True,
         progress=None,
     ) -> None:
         super().__init__(manifest, device, prefixes=prefixes, progress=progress)
@@ -638,73 +640,80 @@ class Mistral5WeightLoader(DirectWeightLoader):
         if mtp_overlay is not None and not self.include_mtp:
             raise ValueError("mtp_overlay requires include_mtp=True")
         self.mtp_overlay = None if mtp_overlay is None else Path(mtp_overlay).expanduser().resolve()
+        self.load_mtp_indexer = bool(load_mtp_indexer)
         self._overlay_keys: set[str] = set()
         self._overlay_storage_ptrs: set[int] = set()
+        self._overlay_copied_bytes: int = 0
 
     def __enter__(self):
         super().__enter__()
         self._overlay_keys.clear()
         self._overlay_storage_ptrs.clear()
+        self._overlay_copied_bytes = 0
         if self.mtp_overlay is not None:
             try:
-                from safetensors.torch import load_file
+                from safetensors import safe_open
 
-                overlay = load_file(str(self.mtp_overlay), device="cpu")
-                non_mtp = sorted(k for k in overlay if not k.startswith("mtp_"))
-                if non_mtp:
-                    raise ValueError(
-                        f"MTP overlay {self.mtp_overlay} contains non-MTP keys: {non_mtp[:5]}"
+                with safe_open(str(self.mtp_overlay), framework="pt", device="cpu") as handle:
+                    overlay_keys = set(handle.keys())
+                    non_mtp = sorted(k for k in overlay_keys if not k.startswith("mtp_"))
+                    if non_mtp:
+                        raise ValueError(
+                            f"MTP overlay {self.mtp_overlay} contains non-MTP keys: {non_mtp[:5]}"
+                        )
+                    unknown = sorted(
+                        k
+                        for k in overlay_keys
+                        if k not in self._sources and k not in _ALLOWED_EXTRA_MTP_OVERLAY_KEYS
                     )
-                unknown = sorted(
-                    k
-                    for k in overlay
-                    if k not in self._sources and k not in _ALLOWED_EXTRA_MTP_OVERLAY_KEYS
-                )
-                if unknown:
-                    raise ValueError(
-                        f"MTP overlay {self.mtp_overlay} contains unrecognized MTP keys: {unknown[:5]}"
-                    )
-                scale_suffixes = (".qscale_weight", ".weight_scale")
-                for k in sorted(overlay):
-                    v = overlay[k]
-                    if k.endswith(".weight"):
-                        prefix = k[: -len(".weight")]
-                        for suf in scale_suffixes:
-                            scale_key = f"{prefix}{suf}"
-                            if scale_key in self._sources and scale_key not in overlay:
-                                raise ValueError(
-                                    f"MTP overlay {self.mtp_overlay} overrides {k!r} without matching "
-                                    f"{scale_key!r}; checkpoint block scales would be stale"
-                                )
-                    else:
-                        for suf in scale_suffixes:
-                            if k.endswith(suf):
-                                weight_key = f"{k[: -len(suf)]}.weight"
-                                if weight_key in self._sources and weight_key not in overlay:
+                    if unknown:
+                        raise ValueError(
+                            f"MTP overlay {self.mtp_overlay} contains unrecognized MTP keys: {unknown[:5]}"
+                        )
+                    scale_suffixes = (".qscale_weight", ".weight_scale")
+                    for k in sorted(overlay_keys):
+                        if k.endswith(".weight"):
+                            prefix = k[: -len(".weight")]
+                            for suf in scale_suffixes:
+                                scale_key = f"{prefix}{suf}"
+                                if scale_key in self._sources and scale_key not in overlay_keys:
                                     raise ValueError(
                                         f"MTP overlay {self.mtp_overlay} overrides {k!r} without matching "
-                                        f"{weight_key!r}; checkpoint weights and block scales would be mismatched"
+                                        f"{scale_key!r}; checkpoint block scales would be stale"
                                     )
-                    if k in self._sources:
-                        base_src = self._sources[k]
-                        if tuple(v.shape) != tuple(base_src.shape):
-                            raise ValueError(
-                                f"MTP overlay {self.mtp_overlay} key {k!r} has shape {tuple(v.shape)}, "
-                                f"expected checkpoint shape {tuple(base_src.shape)}"
-                            )
-                        if v.dtype != base_src.dtype:
-                            raise ValueError(
-                                f"MTP overlay {self.mtp_overlay} key {k!r} has dtype {v.dtype}, "
-                                f"expected checkpoint dtype {base_src.dtype}"
-                            )
-                for k, v in overlay.items():
-                    tensor = v.contiguous()
-                    self._sources[k] = tensor
-                    self._overlay_keys.add(k)
-                    self._overlay_storage_ptrs.add(tensor.untyped_storage().data_ptr())
+                        else:
+                            for suf in scale_suffixes:
+                                if k.endswith(suf):
+                                    weight_key = f"{k[: -len(suf)]}.weight"
+                                    if weight_key in self._sources and weight_key not in overlay_keys:
+                                        raise ValueError(
+                                            f"MTP overlay {self.mtp_overlay} overrides {k!r} without matching "
+                                            f"{weight_key!r}; checkpoint weights and block scales would be mismatched"
+                                        )
+                    for k in sorted(overlay_keys):
+                        if not self.load_mtp_indexer and ".attention.indexer." in k:
+                            continue
+                        tensor = handle.get_tensor(k)
+                        if k in self._sources:
+                            base_src = self._sources[k]
+                            if tuple(tensor.shape) != tuple(base_src.shape):
+                                raise ValueError(
+                                    f"MTP overlay {self.mtp_overlay} key {k!r} has shape {tuple(tensor.shape)}, "
+                                    f"expected checkpoint shape {tuple(base_src.shape)}"
+                                )
+                            if tensor.dtype != base_src.dtype:
+                                raise ValueError(
+                                    f"MTP overlay {self.mtp_overlay} key {k!r} has dtype {tensor.dtype}, "
+                                    f"expected checkpoint dtype {base_src.dtype}"
+                                )
+                        tensor = tensor.contiguous()
+                        self._sources[k] = tensor
+                        self._overlay_keys.add(k)
+                        self._overlay_storage_ptrs.add(tensor.untyped_storage().data_ptr())
             except BaseException:
                 self._overlay_keys.clear()
                 self._overlay_storage_ptrs.clear()
+                self._overlay_copied_bytes = 0
                 super().__exit__(*sys.exc_info())
                 raise
         return self
@@ -715,6 +724,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
         finally:
             self._overlay_keys.clear()
             self._overlay_storage_ptrs.clear()
+            self._overlay_copied_bytes = 0
 
     def _queue_tensor(self, name, *, dtype=None, extent=None, temporary=False):
         self._require_open()
@@ -751,8 +761,13 @@ class Mistral5WeightLoader(DirectWeightLoader):
             destination.copy_(src_cpu)
             if numeric:
                 record_numeric_tensor(destination)
+            self._overlay_copied_bytes += destination.numel() * destination.element_size()
+            if self._display is not None:
+                self._display.update(self._session.payload_bytes + self._overlay_copied_bytes)
             return
         super()._copy(destination, source, numeric=numeric)
+        if self._display is not None and self._overlay_copied_bytes:
+            self._display.update(self._session.payload_bytes + self._overlay_copied_bytes)
 
     @property
     def quantization(self) -> Mapping[str, Any]:

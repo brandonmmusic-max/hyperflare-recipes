@@ -10,7 +10,7 @@ import hashlib
 import json
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -108,7 +108,14 @@ from .localspark import (
 )
 from .mtp import MTPMetadata, MTPPool, PreparedMistral5MTP
 from .pool import PAGE_TOKENS, Mistral5StatePool, continuation_layout, page_bytes
-from .recipe import RECIPE, Mistral5Parameters, _overlay_has_global_kv_tap, _overlay_sha256
+from .recipe import (
+    RECIPE,
+    Mistral5Parameters,
+    _overlay_has_global_kv_tap,
+    _overlay_has_mtp_experts,
+    _overlay_sha256,
+    tiered_model_tag,
+)
 from .speculative_state import ConvSpeculativeState
 from .tokenizer import convert_with_config
 from .vision import (
@@ -2411,6 +2418,123 @@ def _is_low_vram_discrete_gpu(device: torch.device) -> bool:
     return not bool(props.is_integrated) and int(props.total_memory) <= _LOW_VRAM_HOST_OFFLOAD_MAX_BYTES
 
 
+_TIERED_MTP_OVERLAY_SALT_MARKER = ".mistral5_mtp_overlay_salt"
+
+
+def _tiered_mtp_overlay_salt(
+    mtp_overlay: str | Path | None,
+    *,
+    include_mtp_moe: bool,
+) -> str | None:
+    """Return a tiered-MoE checkpoint_key salt when an MTP overlay overrides routed experts."""
+    if mtp_overlay is None or not include_mtp_moe:
+        return None
+    if not _overlay_has_mtp_experts(mtp_overlay):
+        return None
+    return f"mtp_overlay:{_overlay_sha256(mtp_overlay)}"
+
+
+def _validate_tiered_extents_overlay_salt(
+    extents_dir: Path,
+    *,
+    overlay_salt: str | None,
+) -> None:
+    """Fail closed when reusing an extents directory across mismatched MTP expert overlays."""
+    marker_path = extents_dir / _TIERED_MTP_OVERLAY_SALT_MARKER
+    existing_entries = (
+        [entry for entry in extents_dir.iterdir() if entry.name != _TIERED_MTP_OVERLAY_SALT_MARKER]
+        if extents_dir.is_dir()
+        else []
+    )
+    if marker_path.exists():
+        if not existing_entries:
+            if marker_path.is_file():
+                marker_path.unlink()
+        else:
+            try:
+                recorded = marker_path.read_text(encoding="utf-8").strip() if marker_path.is_file() else ""
+            except OSError as exc:
+                raise ValueError(
+                    f"Cannot read MTP overlay marker {marker_path}; use a fresh --offload-extents-dir"
+                ) from exc
+            if overlay_salt is None:
+                raise ValueError(
+                    f"Tiered MoE extents directory {extents_dir} was populated with an MTP expert overlay "
+                    f"({recorded or 'unknown'}); use a fresh --offload-extents-dir for base or dense-only exports"
+                )
+            if recorded != overlay_salt:
+                raise ValueError(
+                    f"Tiered MoE extents directory {extents_dir} was populated with a different MTP expert overlay "
+                    f"({recorded or 'unknown'} != {overlay_salt}); use a fresh --offload-extents-dir"
+                )
+            return
+    if overlay_salt is not None:
+        if existing_entries:
+            raise ValueError(
+                f"Tiered MoE extents directory {extents_dir} already contains extents without a matching "
+                f"MTP expert overlay marker ({overlay_salt}); use a fresh --offload-extents-dir or omit "
+                "--offload-extents-dir to use an isolated default cache directory"
+            )
+        extents_dir.mkdir(parents=True, exist_ok=True)
+        marker_path.write_text(f"{overlay_salt}\n", encoding="utf-8")
+
+
+def _configure_tiered_moe(
+    config: PreparationConfig,
+    manifest: Any,
+    *,
+    shard: TensorParallelShard,
+    group: Any,
+    is_low_vram_discrete: bool,
+) -> TieredMoeAttachment:
+    """Configure tiered MoE offload or shared extents with MTP expert overlay isolation."""
+    model_cfg: Mistral5Config = manifest.config
+    include_mtp_moe = bool(config.mtp and model_cfg.mtp is not None and model_cfg.mtp.is_moe)
+    num_moe_layers = sum(1 for block in model_cfg.blocks if block.is_moe) + (1 if include_mtp_moe else 0)
+    max_decode_tokens = max(
+        max(config.batch_capacities, default=1),
+        max((b * w for b, w in config.speculative_shapes), default=1),
+    )
+    s_active_decode = min(
+        model_cfg.moe.num_experts,
+        max(80, min(160, max_decode_tokens * model_cfg.moe.num_experts_per_tok)),
+    )
+    s_active_prefill = 64 if (config.tiered_moe_offload.enabled and is_low_vram_discrete) else 80
+    overlay_salt = _tiered_mtp_overlay_salt(config.mtp_overlay, include_mtp_moe=include_mtp_moe)
+    tiered = TieredMoeAttachment.configure(
+        config.tiered_moe_offload,
+        model_tag=tiered_model_tag(dim=model_cfg.dim),
+        num_layers=num_moe_layers,
+        num_experts=model_cfg.moe.num_experts,
+        hidden_size=model_cfg.moe.expert_latent_dim,
+        intermediate_size=model_cfg.moe.expert_hidden_dim // shard.world_size,
+        top_k=model_cfg.moe.num_experts_per_tok,
+        kernel_cache=config.kernel_cache,
+        manifest=manifest,
+        group=group,
+        checkpoint_key_salt=overlay_salt,
+        s_active_decode=s_active_decode,
+        s_active_prefill=s_active_prefill,
+        max_decode_tokens=max_decode_tokens,
+        is_sigmoid_router=True,
+        router_score_mode="sigmoid",
+        rank=shard.rank,
+        world_size=shard.world_size,
+        lcm_shards=None,
+        include_mtp=include_mtp_moe,
+    )
+    if tiered.config is not None:
+        try:
+            _validate_tiered_extents_overlay_salt(
+                tiered.config.extents_dir,
+                overlay_salt=overlay_salt,
+            )
+        except BaseException:
+            tiered.close()
+            raise
+    return tiered
+
+
 @torch.no_grad()
 @with_autotune_effort
 def prepare_rank(
@@ -2447,40 +2571,13 @@ def prepare_rank(
 
     cleanup = _RankCleanup(device)
     try:
-        from .recipe import tiered_model_tag
-
         is_low_vram_discrete = _is_low_vram_discrete_gpu(device)
-        include_mtp_moe = bool(config.mtp and model_cfg.mtp is not None and model_cfg.mtp.is_moe)
-        num_moe_layers = sum(1 for block in model_cfg.blocks if block.is_moe) + (1 if include_mtp_moe else 0)
-        max_decode_tokens = max(
-            max(config.batch_capacities, default=1),
-            max((b * w for b, w in config.speculative_shapes), default=1),
-        )
-        s_active_decode = min(
-            model_cfg.moe.num_experts,
-            max(80, min(160, max_decode_tokens * model_cfg.moe.num_experts_per_tok)),
-        )
-        s_active_prefill = 64 if (config.tiered_moe_offload.enabled and is_low_vram_discrete) else 80
-        tiered = TieredMoeAttachment.configure(
-            config.tiered_moe_offload,
-            model_tag=tiered_model_tag(dim=model_cfg.dim),
-            num_layers=num_moe_layers,
-            num_experts=model_cfg.moe.num_experts,
-            hidden_size=model_cfg.moe.expert_latent_dim,
-            intermediate_size=model_cfg.moe.expert_hidden_dim // shard.world_size,
-            top_k=model_cfg.moe.num_experts_per_tok,
-            kernel_cache=config.kernel_cache,
-            manifest=manifest,
+        tiered = _configure_tiered_moe(
+            config,
+            manifest,
+            shard=shard,
             group=group,
-            s_active_decode=s_active_decode,
-            s_active_prefill=s_active_prefill,
-            max_decode_tokens=max_decode_tokens,
-            is_sigmoid_router=True,
-            router_score_mode="sigmoid",
-            rank=shard.rank,
-            world_size=shard.world_size,
-            lcm_shards=None,
-            include_mtp=include_mtp_moe,
+            is_low_vram_discrete=is_low_vram_discrete,
         )
         cleanup.tiered = tiered
 

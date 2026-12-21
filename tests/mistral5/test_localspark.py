@@ -22,12 +22,14 @@ import triton
 
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.weights import DirectWeightLoader
-from hyperflare_recipes.parameters import ContextParallelParameters
+from hyperflare_recipes.parameters import ContextParallelParameters, TieredMoeOffloadParameters
 from hyperflare_recipes.recipes import recipes
 from hyperflare_recipes.recipes.mistral5.bootstrap import (
+    _TIERED_MTP_OVERLAY_SALT_MARKER,
     PreparationConfig,
     _PreparedSpeculativeRound,
     _absorb_capacities,
+    _configure_tiered_moe,
     _decode_batch_capacities,
     _one_shot_all_reduce_tokens,
     _preparation_identities,
@@ -65,8 +67,10 @@ from hyperflare_recipes.recipes.mistral5.recipe import (
     Mistral5Parameters,
     __all__ as RECIPE_ALL,
     _OVERLAY_GKV_CACHE,
+    _OVERLAY_MTP_EXPERTS_CACHE,
     _OVERLAY_SHA256_CACHE,
     _overlay_has_global_kv_tap,
+    _overlay_has_mtp_experts,
     _overlay_sha256,
 )
 from hyperflare_recipes.recipes.mistral5.weights import (
@@ -844,8 +848,9 @@ def test_localspark_contract_codec_layout_and_pool_snapshot_restore_cpu() -> Non
 def test_overlay_stat_cache_hit_and_invalidation_cpu(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify _overlay_has_global_kv_tap and _overlay_sha256 hit stat cache and invalidate on change."""
+    """Verify _overlay_has_global_kv_tap, _overlay_has_mtp_experts, and _overlay_sha256 hit stat cache and invalidate on change."""
     _OVERLAY_GKV_CACHE.clear()
+    _OVERLAY_MTP_EXPERTS_CACHE.clear()
     _OVERLAY_SHA256_CACHE.clear()
 
     ov_path = _write_overlay(tmp_path / "cached_ov.safetensors", dim=64, include_gkv=False, seed=3)
@@ -862,29 +867,320 @@ def test_overlay_stat_cache_hit_and_invalidation_cpu(
     monkeypatch.setattr(hashlib, "file_digest", _counting_file_digest)
 
     assert _overlay_has_global_kv_tap(ov_path) is False
+    assert _overlay_has_mtp_experts(ov_path) is False
     assert _overlay_sha256(ov_path) == expected_sha_1
     assert digest_calls == 1
 
     # Second calls on unchanged file hit stat cache without re-hashing or re-opening.
     assert _overlay_has_global_kv_tap(ov_path) is False
+    assert _overlay_has_mtp_experts(ov_path) is False
     assert _overlay_sha256(ov_path) == expected_sha_1
     assert digest_calls == 1
 
-    # Overwriting the file with GlobalKVTap keys changes size/mtime_ns and invalidates both caches.
-    _write_overlay(ov_path, dim=64, include_gkv=True, seed=4)
+    # Overwriting the file with GlobalKVTap and routed MTP expert keys invalidates all three caches.
+    _write_overlay(
+        ov_path,
+        dim=64,
+        include_gkv=True,
+        seed=4,
+        extra={"mtp_layers.0.experts.0.w1.weight": torch.zeros((4, 4), dtype=torch.uint8)},
+    )
     st = ov_path.stat()
     os.utime(ov_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
     expected_sha_2 = hashlib.sha256(ov_path.read_bytes()).hexdigest()
     assert expected_sha_2 != expected_sha_1
 
     assert _overlay_has_global_kv_tap(ov_path) is True
+    assert _overlay_has_mtp_experts(ov_path) is True
     assert _overlay_sha256(ov_path) == expected_sha_2
     assert digest_calls == 2
 
-    # Repeated calls after update hit the new cache entry.
+    # Repeated calls after update hit the updated cache entries.
     assert _overlay_has_global_kv_tap(ov_path) is True
+    assert _overlay_has_mtp_experts(ov_path) is True
     assert _overlay_sha256(ov_path) == expected_sha_2
     assert digest_calls == 2
+
+    # Missing or corrupt files return False without raising.
+    empty_file = tmp_path / "empty_experts.safetensors"
+    empty_file.write_bytes(b"")
+    assert _overlay_has_mtp_experts(empty_file) is False
+    assert _overlay_has_mtp_experts(tmp_path / "missing_experts.safetensors") is False
+
+
+def test_tiered_moe_offload_mtp_overlay_extent_isolation_and_explicit_dir_guards_cpu(
+    tmp_path: Path,
+) -> None:
+    """Verify tiered MoE checkpoint_key isolation for MTP expert overlays and fail-closed explicit extents_dir guards."""
+    dim = 64
+    snap_dir = tmp_path / "snap"
+    snap_dir.mkdir()
+    cfg_dict = _canonical_mistral5_config_dict(
+        pattern="M*E",
+        dim=dim,
+        head_dim=256,
+        n_heads=16,
+        vocab_size=256,
+        num_experts=4,
+        num_experts_per_tok=2,
+        expert_hidden_dim=128,
+        expert_latent_dim=64,
+    )
+    (snap_dir / "params.json").write_text(json.dumps(cfg_dict), encoding="utf-8")
+    save_file(
+        {
+            "tok_embeddings.weight": torch.randn((256, dim), dtype=torch.bfloat16),
+            "mtp_norm.weight": torch.ones((dim,), dtype=torch.bfloat16),
+        },
+        str(snap_dir / "consolidated.safetensors"),
+    )
+    manifest = inspect_mistral5_checkpoint(snap_dir)
+
+    ov_dense_gkv = _write_overlay(tmp_path / "ov_dense_gkv.safetensors", dim=dim, include_gkv=True, seed=31)
+    ov_experts_a = _write_overlay(
+        tmp_path / "ov_experts_a.safetensors",
+        dim=dim,
+        include_gkv=False,
+        seed=32,
+        extra={
+            "mtp_layers.0.experts.0.w1.weight": torch.full((128, 32), 1, dtype=torch.uint8),
+            "mtp_layers.0.experts.0.w1.weight_scale": torch.full((128, 2), 127, dtype=torch.uint8),
+        },
+    )
+    ov_experts_b = _write_overlay(
+        tmp_path / "ov_experts_b.safetensors",
+        dim=dim,
+        include_gkv=False,
+        seed=33,
+        extra={
+            "mtp_layers.0.experts.0.w1.weight": torch.full((128, 32), 2, dtype=torch.uint8),
+            "mtp_layers.0.experts.0.w1.weight_scale": torch.full((128, 2), 127, dtype=torch.uint8),
+        },
+    )
+    assert _overlay_has_mtp_experts(ov_dense_gkv) is False
+    assert _overlay_has_mtp_experts(ov_experts_a) is True
+    assert _overlay_has_mtp_experts(ov_experts_b) is True
+
+    kernel_cache = tmp_path / "kernel_cache"
+
+    def _cfg(
+        *,
+        overlay: Path | None,
+        extents_dir: Path | None = None,
+        world_size: int = 1,
+    ) -> PreparationConfig:
+        offload = TieredMoeOffloadParameters(
+            enabled=True,
+            predictor_mode="none",
+            extents_dir=None if extents_dir is None else str(extents_dir),
+        )
+        params = replace(
+            RECIPE.parameters,
+            context_parallel=ContextParallelParameters(enabled=False),
+            tiered_moe_offload=offload,
+            localspark=LocalSparkParameters(mtp_overlay=None if overlay is None else str(overlay)),
+        )
+        return PreparationConfig(
+            parameters=params,
+            devices=tuple(range(world_size)),
+            kernel_cache=kernel_cache,
+        )
+
+    shard1 = TensorParallelShard(0, 1)
+    t_base = _configure_tiered_moe(_cfg(overlay=None), manifest, shard=shard1, group=None, is_low_vram_discrete=False)
+    t_dense = _configure_tiered_moe(
+        _cfg(overlay=ov_dense_gkv), manifest, shard=shard1, group=None, is_low_vram_discrete=False
+    )
+    t_exp_a = _configure_tiered_moe(
+        _cfg(overlay=ov_experts_a), manifest, shard=shard1, group=None, is_low_vram_discrete=False
+    )
+    t_exp_b = _configure_tiered_moe(
+        _cfg(overlay=ov_experts_b), manifest, shard=shard1, group=None, is_low_vram_discrete=False
+    )
+    try:
+        assert t_base.config is not None and t_dense.config is not None
+        assert t_exp_a.config is not None and t_exp_b.config is not None
+        # Dense/GlobalKVTap-only overlay reuses the base checkpoint_key and default extents_dir.
+        assert t_dense.config.checkpoint_key == t_base.config.checkpoint_key
+        assert t_dense.config.extents_dir == t_base.config.extents_dir
+        assert not (t_base.config.extents_dir / _TIERED_MTP_OVERLAY_SALT_MARKER).exists()
+        # Overlays containing mtp_layers.0.experts.* get isolated checkpoint_key and default extents_dir.
+        assert t_exp_a.config.checkpoint_key != t_base.config.checkpoint_key
+        assert t_exp_a.config.extents_dir != t_base.config.extents_dir
+        assert t_exp_b.config.checkpoint_key != t_base.config.checkpoint_key
+        assert t_exp_b.config.checkpoint_key != t_exp_a.config.checkpoint_key
+        assert t_exp_b.config.extents_dir != t_exp_a.config.extents_dir
+    finally:
+        for att in (t_base, t_dense, t_exp_a, t_exp_b):
+            att.close()
+
+    # Scenario (a): existing base explicit --offload-extents-dir allows dense-only reuse but rejects expert overlay.
+    base_ext_dir = tmp_path / "explicit_base"
+    t_eb = _configure_tiered_moe(
+        _cfg(overlay=None, extents_dir=base_ext_dir), manifest, shard=shard1, group=None, is_low_vram_discrete=False
+    )
+    t_eb.close()
+    (base_ext_dir / "extents_manifest.json").write_text("{}", encoding="utf-8")
+    (base_ext_dir / "seg_000.bin").write_bytes(b"\x00" * 16)
+
+    t_eb_dense = _configure_tiered_moe(
+        _cfg(overlay=ov_dense_gkv, extents_dir=base_ext_dir),
+        manifest,
+        shard=shard1,
+        group=None,
+        is_low_vram_discrete=False,
+    )
+    t_eb_dense.close()
+
+    with pytest.raises(ValueError, match="--offload-extents-dir"):
+        _configure_tiered_moe(
+            _cfg(overlay=ov_experts_a, extents_dir=base_ext_dir),
+            manifest,
+            shard=shard1,
+            group=None,
+            is_low_vram_discrete=False,
+        )
+
+    # Scenario (b): existing expert-overlaid explicit --offload-extents-dir allows same overlay,
+    # and rejects a different expert overlay, a dense-only overlay, or no overlay.
+    ov_ext_dir = tmp_path / "explicit_ov_a"
+    t_ea = _configure_tiered_moe(
+        _cfg(overlay=ov_experts_a, extents_dir=ov_ext_dir),
+        manifest,
+        shard=shard1,
+        group=None,
+        is_low_vram_discrete=False,
+    )
+    t_ea.close()
+    assert (ov_ext_dir / _TIERED_MTP_OVERLAY_SALT_MARKER).is_file()
+    (ov_ext_dir / "extents_manifest.json").write_text("{}", encoding="utf-8")
+    (ov_ext_dir / "seg_000.bin").write_bytes(b"\x00" * 16)
+
+    # Same expert overlay reuses cleanly.
+    t_ea_reuse = _configure_tiered_moe(
+        _cfg(overlay=ov_experts_a, extents_dir=ov_ext_dir),
+        manifest,
+        shard=shard1,
+        group=None,
+        is_low_vram_discrete=False,
+    )
+    t_ea_reuse.close()
+
+    # Different expert overlay, dense-only overlay, and base export all fail closed.
+    for mismatched in (ov_experts_b, ov_dense_gkv, None):
+        with pytest.raises(ValueError, match="--offload-extents-dir"):
+            _configure_tiered_moe(
+                _cfg(overlay=mismatched, extents_dir=ov_ext_dir),
+                manifest,
+                shard=shard1,
+                group=None,
+                is_low_vram_discrete=False,
+            )
+
+    # Aborted pre-ingest directory (marker present with zero extent files) resets cleanly.
+    aborted_dir = tmp_path / "explicit_aborted"
+    t_ab = _configure_tiered_moe(
+        _cfg(overlay=ov_experts_a, extents_dir=aborted_dir),
+        manifest,
+        shard=shard1,
+        group=None,
+        is_low_vram_discrete=False,
+    )
+    t_ab.close()
+    t_ab_retry = _configure_tiered_moe(
+        _cfg(overlay=ov_experts_b, extents_dir=aborted_dir),
+        manifest,
+        shard=shard1,
+        group=None,
+        is_low_vram_discrete=False,
+    )
+    t_ab_retry.close()
+
+    # Multi-rank explicit --offload-extents-dir enforces the guard on the per-rank tp{W}_rank{r} directory.
+    tp2_dir = tmp_path / "explicit_tp2"
+    shard_tp2_r0 = TensorParallelShard(0, 2)
+    t_tp2 = _configure_tiered_moe(
+        _cfg(overlay=None, extents_dir=tp2_dir, world_size=2),
+        manifest,
+        shard=shard_tp2_r0,
+        group=None,
+        is_low_vram_discrete=False,
+    )
+    assert t_tp2.config is not None
+    rank0_dir = t_tp2.config.extents_dir
+    assert rank0_dir == tp2_dir / "tp2_rank0"
+    t_tp2.close()
+    (rank0_dir / "extents_manifest.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="--offload-extents-dir"):
+        _configure_tiered_moe(
+            _cfg(overlay=ov_experts_a, extents_dir=tp2_dir, world_size=2),
+            manifest,
+            shard=shard_tp2_r0,
+            group=None,
+            is_low_vram_discrete=False,
+        )
+
+
+def test_global_kv_tap_prepare_round_slots_shape_validation_cpu() -> None:
+    """Verify static shape validation for PreparedMistral5GlobalKVTap.prepare_round_slots without host syncs."""
+    rows, max_pages, k_sel = 4, 8, DONOR_TOPK
+    ok_sel = torch.full((rows, k_sel), -1, dtype=torch.int32)
+    ok_pt = torch.full((rows, max_pages), -1, dtype=torch.int32)
+    ok_clens = torch.zeros((rows,), dtype=torch.int32)
+
+    PreparedMistral5GlobalKVTap._validate_round_slot_inputs(
+        ok_sel, ok_pt, ok_clens, rows=rows, max_pages=max_pages, k_sel=k_sel
+    )
+    # Extra rows in target_page_tables and committed_lens are permitted (kernel indexes 0..rows-1).
+    PreparedMistral5GlobalKVTap._validate_round_slot_inputs(
+        ok_sel,
+        torch.full((rows + 2, max_pages), -1, dtype=torch.int32),
+        torch.zeros((rows + 2,), dtype=torch.int32),
+        rows=rows,
+        max_pages=max_pages,
+        k_sel=k_sel,
+    )
+
+    with pytest.raises(ValueError, match="max_pages"):
+        PreparedMistral5GlobalKVTap._validate_round_slot_inputs(
+            ok_sel, torch.full((rows, max_pages - 1), -1, dtype=torch.int32), ok_clens,
+            rows=rows, max_pages=max_pages, k_sel=k_sel,
+        )
+    with pytest.raises(ValueError, match="max_pages"):
+        PreparedMistral5GlobalKVTap._validate_round_slot_inputs(
+            ok_sel, torch.full((rows, max_pages + 1), -1, dtype=torch.int32), ok_clens,
+            rows=rows, max_pages=max_pages, k_sel=k_sel,
+        )
+    with pytest.raises(ValueError, match="row count"):
+        PreparedMistral5GlobalKVTap._validate_round_slot_inputs(
+            ok_sel, torch.full((rows - 1, max_pages), -1, dtype=torch.int32), ok_clens,
+            rows=rows, max_pages=max_pages, k_sel=k_sel,
+        )
+    with pytest.raises(ValueError, match="2D"):
+        PreparedMistral5GlobalKVTap._validate_round_slot_inputs(
+            ok_sel, torch.full((rows * max_pages,), -1, dtype=torch.int32), ok_clens,
+            rows=rows, max_pages=max_pages, k_sel=k_sel,
+        )
+    with pytest.raises(ValueError, match="donor_selected_positions"):
+        PreparedMistral5GlobalKVTap._validate_round_slot_inputs(
+            torch.full((rows, k_sel // 2), -1, dtype=torch.int32), ok_pt, ok_clens,
+            rows=rows, max_pages=max_pages, k_sel=k_sel,
+        )
+    with pytest.raises(ValueError, match="donor_selected_positions"):
+        PreparedMistral5GlobalKVTap._validate_round_slot_inputs(
+            torch.full((rows - 1, k_sel), -1, dtype=torch.int32), ok_pt, ok_clens,
+            rows=rows, max_pages=max_pages, k_sel=k_sel,
+        )
+    with pytest.raises(ValueError, match="committed_lens"):
+        PreparedMistral5GlobalKVTap._validate_round_slot_inputs(
+            ok_sel, ok_pt, torch.zeros((rows - 1,), dtype=torch.int32),
+            rows=rows, max_pages=max_pages, k_sel=k_sel,
+        )
+    with pytest.raises(ValueError, match="committed_lens"):
+        PreparedMistral5GlobalKVTap._validate_round_slot_inputs(
+            ok_sel, ok_pt, torch.zeros((rows, 1), dtype=torch.int32),
+            rows=rows, max_pages=max_pages, k_sel=k_sel,
+        )
 
 
 def test_weight_loader_overlay_validation_copy_and_passthrough_cpu(
@@ -989,7 +1285,8 @@ def test_weight_loader_overlay_validation_copy_and_passthrough_cpu(
             with Mistral5WeightLoader(manifest, "cpu", prefixes=("tok_embeddings.", "mtp_"), mtp_overlay=ov_bad):
                 pass
 
-    # 2. Full-MTP overlay including checkpoint indexer weights loads cleanly even if caller skips indexer load.
+    # 2. Full-MTP overlay including checkpoint indexer weights loads cleanly and skips materializing
+    #    indexer tensors when load_mtp_indexer=False, while updating progress byte accounting.
     ov_with_idx = tmp_path / "full_mtp_with_indexer.safetensors"
     save_file(
         {
@@ -998,10 +1295,33 @@ def test_weight_loader_overlay_validation_copy_and_passthrough_cpu(
         },
         str(ov_with_idx),
     )
-    with Mistral5WeightLoader(manifest, "cpu", prefixes=("tok_embeddings.", "mtp_"), mtp_overlay=ov_with_idx) as loader:
+
+    class _FakeDisplay:
+        def __init__(self) -> None:
+            self.updates: list[int] = []
+
+        def update(self, selected_bytes: int) -> None:
+            self.updates.append(int(selected_bytes))
+
+    with Mistral5WeightLoader(
+        manifest,
+        "cpu",
+        prefixes=("tok_embeddings.", "mtp_"),
+        mtp_overlay=ov_with_idx,
+        load_mtp_indexer=False,
+    ) as loader:
+        assert "mtp_norm.weight" in loader._overlay_keys
+        assert "mtp_layers.0.attention.indexer.wq_b.weight" not in loader._overlay_keys
+        display = _FakeDisplay()
+        loader._display = display
         loaded_norm = loader.load_tensor("mtp_norm.weight", temporary=True)
         assert torch.equal(loaded_norm, torch.full((dim,), 2.0, dtype=torch.bfloat16))
         assert sessions[-1].calls == []  # handled by overlay _copy, not DirectWeightSession
+        expected_norm_bytes = loaded_norm.numel() * loaded_norm.element_size()
+        assert display.updates == [expected_norm_bytes]
+        sessions[-1].payload_bytes = 4096
+        _ = loader.load_tensor("tok_embeddings.weight", temporary=True)
+        assert display.updates[-1] == 4096 + expected_norm_bytes
 
     # 3. Non-floating-point GlobalKVTap tensor (int32 and bool) rejected in load_global_kv_tap.
     for bad_dtype, bad_val in ((torch.int32, 1), (torch.bool, True)):
@@ -1350,6 +1670,16 @@ def test_global_kv_tap_parity_graph_capture_and_scratch_poison_cuda() -> None:
 
         gkv.prepare_round_slots(donor_sel, pt, clens)
         gkv.run_and_dual_norm(res, positions, attn_w, short_w, normed, shortcut)
+
+        # Verify standalone prepare_round_slots rejects mismatched shapes before kernel launch.
+        with pytest.raises(ValueError, match="max_pages"):
+            gkv.prepare_round_slots(donor_sel, pt[:, :-1].contiguous(), clens)
+        with pytest.raises(ValueError, match="row count"):
+            gkv.prepare_round_slots(donor_sel, pt[:-1].contiguous(), clens)
+        with pytest.raises(ValueError, match="donor_selected_positions"):
+            gkv.prepare_round_slots(donor_sel[:, :-1].contiguous(), pt, clens)
+        with pytest.raises(ValueError, match="committed_lens"):
+            gkv.prepare_round_slots(donor_sel, pt, clens[:-1].contiguous())
 
         # Reference FP32 computation from exact dequantized FP8 donor KV.
         def _rms(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:

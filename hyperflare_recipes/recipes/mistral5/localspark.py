@@ -931,6 +931,7 @@ class PreparedMistral5GlobalKVTap:
 
         self.rows = rows
         self.max_pages = max_pages
+        self.k_sel = DONOR_TOPK
         self.weights = weights
         self.donor_kv = donor_kv
         self.norm_eps = float(norm_eps)
@@ -1118,6 +1119,39 @@ class PreparedMistral5GlobalKVTap:
             self.delta,
         ]
 
+    @staticmethod
+    def _validate_round_slot_inputs(
+        donor_selected_positions: torch.Tensor,
+        target_page_tables: torch.Tensor,
+        committed_lens: torch.Tensor,
+        *,
+        rows: int,
+        max_pages: int,
+        k_sel: int,
+    ) -> None:
+        if tuple(donor_selected_positions.shape) != (rows, k_sel):
+            raise ValueError(
+                f"donor_selected_positions must have shape {(rows, k_sel)}, "
+                f"got {tuple(donor_selected_positions.shape)}"
+            )
+        if target_page_tables.ndim != 2:
+            raise ValueError(
+                f"target_page_tables must be 2D [>=rows, max_pages], got shape {tuple(target_page_tables.shape)}"
+            )
+        if target_page_tables.shape[0] < rows:
+            raise ValueError(
+                f"target_page_tables row count {target_page_tables.shape[0]} is smaller than {rows}"
+            )
+        if target_page_tables.shape[1] != max_pages:
+            raise ValueError(
+                f"target_page_tables page count {target_page_tables.shape[1]} != configured max_pages {max_pages}"
+            )
+        if committed_lens.ndim != 1 or committed_lens.shape[0] < rows:
+            raise ValueError(
+                f"committed_lens must be 1D with at least {rows} entries, "
+                f"got shape {tuple(committed_lens.shape)}"
+            )
+
     def prepare_round_slots(
         self,
         donor_selected_positions: torch.Tensor,
@@ -1125,6 +1159,14 @@ class PreparedMistral5GlobalKVTap:
         committed_lens: torch.Tensor,
     ) -> None:
         """Resolve logical donor positions to Block 22 physical slots once per verify round."""
+        self._validate_round_slot_inputs(
+            donor_selected_positions,
+            target_page_tables,
+            committed_lens,
+            rows=self.rows,
+            max_pages=self.max_pages,
+            k_sel=self.k_sel,
+        )
         num_pages = int(self.donor_kv.key_cache.shape[0])
         launch_triton(
             _map_donor_phys_slots_kernel,

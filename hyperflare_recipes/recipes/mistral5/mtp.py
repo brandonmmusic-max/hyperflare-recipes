@@ -3289,7 +3289,13 @@ class PreparedMistral5MTP:
         page_tables: torch.Tensor | None = None,
         state_rows: torch.Tensor | None = None,
     ) -> None:
-        """Absorb variable-count accepted ``(token_ids, target_hidden)`` pairs across a batch."""
+        """Absorb variable-count accepted ``(token_ids, target_hidden)`` pairs across a batch.
+
+        Standalone callers capturing ``absorb_batch`` inside a ``torch.cuda.CUDAGraph`` must run
+        one eager warmup call for each ``(batch, width)`` specialization beforehand so the
+        on-demand pack kernel (``_pack_absorb_local_batch_kernel`` or
+        ``_pack_absorb_batch_kernel``) is compiled into ``_pack_absorb_cache`` before capture.
+        """
         if token_ids.ndim != 2 or hidden_states.ndim != 3:
             raise ValueError("absorb_batch expects token_ids [B, W] and hidden_states [B, W, dim]")
         batch, width = (int(d) for d in token_ids.shape)
