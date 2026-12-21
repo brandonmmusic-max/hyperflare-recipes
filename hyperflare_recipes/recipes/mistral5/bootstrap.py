@@ -1447,6 +1447,7 @@ class _SpeculativeContext:
             allocate_tiered_prefill_acc=decoder_needs_tiered_prefill_acc(
                 weights, max_verify_tokens, mode="verify"
             ),
+            dedicated_selected_positions=pool.include_donor_indices,
         )
 
     def verify_scratch_for(self, tokens: int) -> DecoderScratch:
@@ -3057,6 +3058,7 @@ def _prepare_rank_body(
             allocate_mxfp8=decoder_weights_have_mxfp8_inputs(weights),
             allocate_tiered_scratch=tiered.enabled,
             allocate_tiered_prefill_acc=tiered.enabled,
+            dedicated_selected_positions=pool.include_donor_indices,
         )
         zero_scratch_tensors.extend(_decoder_scratch_tensors(shared_prefill_scratch))
         prefill_indexer_supertile_k = 4096 if (tiered.enabled and _is_low_vram_discrete_gpu(device)) else 0

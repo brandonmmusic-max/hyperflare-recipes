@@ -66,9 +66,7 @@ from hyperflare_recipes.recipes.mistral5.recipe import (
     LocalSparkParameters,
     Mistral5Parameters,
     __all__ as RECIPE_ALL,
-    _OVERLAY_GKV_CACHE,
-    _OVERLAY_MTP_EXPERTS_CACHE,
-    _OVERLAY_SHA256_CACHE,
+    _OVERLAY_METADATA_CACHE,
     _overlay_has_global_kv_tap,
     _overlay_has_mtp_experts,
     _overlay_sha256,
@@ -734,7 +732,8 @@ def test_localspark_contract_codec_layout_and_pool_snapshot_restore_cpu() -> Non
         include_donor_indices=True,
         mtp_local_window=window,
     )
-    assert pool.include_mtp is False
+    assert pool.include_mtp_pages is False
+    assert pool.has_local_mtp is True
     assert pool.include_donor_indices is True
     assert pool.mtp_local_window == window
     assert not any(name.startswith("mtp.") for name in pool.pages)
@@ -848,13 +847,21 @@ def test_localspark_contract_codec_layout_and_pool_snapshot_restore_cpu() -> Non
 def test_overlay_stat_cache_hit_and_invalidation_cpu(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify _overlay_has_global_kv_tap, _overlay_has_mtp_experts, and _overlay_sha256 hit stat cache and invalidate on change."""
-    _OVERLAY_GKV_CACHE.clear()
-    _OVERLAY_MTP_EXPERTS_CACHE.clear()
-    _OVERLAY_SHA256_CACHE.clear()
+    """Verify unified overlay stat cache reads headers once, lazily hashes SHA-256, and invalidates on change."""
+    import hyperflare_recipes.recipes.mistral5.recipe as recipe_mod
+
+    _OVERLAY_METADATA_CACHE.clear()
 
     ov_path = _write_overlay(tmp_path / "cached_ov.safetensors", dim=64, include_gkv=False, seed=3)
     expected_sha_1 = hashlib.sha256(ov_path.read_bytes()).hexdigest()
+
+    header_calls = 0
+    real_read_header = recipe_mod._read_safetensors_header
+
+    def _counting_read_header(*args, **kwargs):
+        nonlocal header_calls
+        header_calls += 1
+        return real_read_header(*args, **kwargs)
 
     digest_calls = 0
     real_file_digest = hashlib.file_digest
@@ -864,20 +871,27 @@ def test_overlay_stat_cache_hit_and_invalidation_cpu(
         digest_calls += 1
         return real_file_digest(*args, **kwargs)
 
+    monkeypatch.setattr(recipe_mod, "_read_safetensors_header", _counting_read_header)
     monkeypatch.setattr(hashlib, "file_digest", _counting_file_digest)
 
+    # First header probe reads the safetensors header once for both GlobalKVTap and MTP-expert flags.
+    assert _overlay_has_global_kv_tap(ov_path) is False
+    assert _overlay_has_mtp_experts(ov_path) is False
+    assert header_calls == 1
+    assert digest_calls == 0
+
+    assert _overlay_sha256(ov_path) == expected_sha_1
+    assert header_calls == 1
+    assert digest_calls == 1
+
+    # Second calls on unchanged file hit the single stat cache without re-reading or re-hashing.
     assert _overlay_has_global_kv_tap(ov_path) is False
     assert _overlay_has_mtp_experts(ov_path) is False
     assert _overlay_sha256(ov_path) == expected_sha_1
+    assert header_calls == 1
     assert digest_calls == 1
 
-    # Second calls on unchanged file hit stat cache without re-hashing or re-opening.
-    assert _overlay_has_global_kv_tap(ov_path) is False
-    assert _overlay_has_mtp_experts(ov_path) is False
-    assert _overlay_sha256(ov_path) == expected_sha_1
-    assert digest_calls == 1
-
-    # Overwriting the file with GlobalKVTap and routed MTP expert keys invalidates all three caches.
+    # Overwriting the file with GlobalKVTap and routed MTP expert keys invalidates the stat cache entry.
     _write_overlay(
         ov_path,
         dim=64,
@@ -892,13 +906,15 @@ def test_overlay_stat_cache_hit_and_invalidation_cpu(
 
     assert _overlay_has_global_kv_tap(ov_path) is True
     assert _overlay_has_mtp_experts(ov_path) is True
+    assert header_calls == 2
     assert _overlay_sha256(ov_path) == expected_sha_2
     assert digest_calls == 2
 
-    # Repeated calls after update hit the updated cache entries.
+    # Repeated calls after update hit the updated cache entry.
     assert _overlay_has_global_kv_tap(ov_path) is True
     assert _overlay_has_mtp_experts(ov_path) is True
     assert _overlay_sha256(ov_path) == expected_sha_2
+    assert header_calls == 2
     assert digest_calls == 2
 
     # Missing or corrupt files return False without raising.
@@ -1181,6 +1197,120 @@ def test_global_kv_tap_prepare_round_slots_shape_validation_cpu() -> None:
             ok_sel, ok_pt, torch.zeros((rows, 1), dtype=torch.int32),
             rows=rows, max_pages=max_pages, k_sel=k_sel,
         )
+    # Non-unit inner-dimension strides violate _map_donor_phys_slots_kernel indexing.
+    with pytest.raises(ValueError, match="stride"):
+        PreparedMistral5GlobalKVTap._validate_round_slot_inputs(
+            torch.full((rows, k_sel * 2), -1, dtype=torch.int32)[:, ::2],
+            ok_pt,
+            ok_clens,
+            rows=rows,
+            max_pages=max_pages,
+            k_sel=k_sel,
+        )
+    with pytest.raises(ValueError, match="stride"):
+        PreparedMistral5GlobalKVTap._validate_round_slot_inputs(
+            ok_sel,
+            torch.full((max_pages, rows), -1, dtype=torch.int32).t(),
+            ok_clens,
+            rows=rows,
+            max_pages=max_pages,
+            k_sel=k_sel,
+        )
+    with pytest.raises(ValueError, match="stride"):
+        PreparedMistral5GlobalKVTap._validate_round_slot_inputs(
+            ok_sel,
+            ok_pt,
+            torch.zeros((rows * 2,), dtype=torch.int32)[::2],
+            rows=rows,
+            max_pages=max_pages,
+            k_sel=k_sel,
+        )
+
+
+def test_decoder_scratch_dedicated_selected_positions_disjoint_from_overlay_slab_cpu() -> None:
+    """Verify dedicated_selected_positions isolates selected_positions from DecoderScratch.overlay_slab."""
+    from hyperflare_recipes.recipes.mistral5.decoder import DecoderScratch
+
+    cfg = Mistral5Config.from_dict(
+        _canonical_mistral5_config_dict(
+            pattern="M*EM-",
+            dim=256,
+            head_dim=256,
+            n_heads=16,
+            vocab_size=256,
+            num_experts=4,
+            num_experts_per_tok=2,
+            expert_hidden_dim=128,
+            expert_latent_dim=64,
+            topk=DONOR_TOPK,
+        )
+    )
+    cfg = replace(
+        cfg,
+        gdp=replace(cfg.gdp, n_qk_heads=4, n_v_heads=4, qk_head_dim=128, v_head_dim=64),
+    )
+
+    # Default allocation preserves overlay_slab reuse for non-GlobalKVTap runs.
+    default_scratch = DecoderScratch.allocate(
+        8, cfg, "cpu", world_size=1, compute_logits=False, allocate_mxfp8=False
+    )
+    assert default_scratch.overlay_slab is not None
+    assert default_scratch.sparse_mqa.indexer is not None
+    d_slab_start = default_scratch.overlay_slab.data_ptr()
+    d_slab_end = d_slab_start + default_scratch.overlay_slab.nbytes
+    d_sel = default_scratch.sparse_mqa.indexer.selected_positions
+    d_sel_start = d_sel.data_ptr()
+    d_sel_end = d_sel_start + d_sel.numel() * d_sel.element_size()
+    assert d_slab_start <= d_sel_start < d_sel_end <= d_slab_end
+
+    # Opt-in dedicated_selected_positions isolates selected_positions across TP1/TP2 and prefix views.
+    for world_size in (1, 2):
+        for tokens in (1, 8, 64, 256):
+            scratch = DecoderScratch.allocate(
+                tokens,
+                cfg,
+                "cpu",
+                world_size=world_size,
+                compute_logits=False,
+                allocate_mxfp8=False,
+                dedicated_selected_positions=True,
+            )
+            assert scratch.overlay_slab is not None
+            idx_sc = scratch.sparse_mqa.indexer
+            assert idx_sc is not None
+            slab_start = scratch.overlay_slab.data_ptr()
+            slab_end = slab_start + scratch.overlay_slab.nbytes
+
+            # Non-persisted indexer buffers stay inside overlay_slab (256B aligned).
+            for name, buf in (
+                ("q_normed", idx_sc.q_normed),
+                ("q_raw", idx_sc.q_raw),
+                ("kw_raw", idx_sc.kw_raw),
+                ("q_fp8", idx_sc.q_fp8),
+                ("query_weights", idx_sc.query_weights),
+            ):
+                s = buf.data_ptr()
+                e = s + buf.numel() * buf.element_size()
+                assert slab_start <= s < e <= slab_end, f"indexer.{name} not inside overlay_slab"
+                assert (s - slab_start) % 256 == 0, f"indexer.{name} not 256B aligned"
+
+            sel = idx_sc.selected_positions
+            sel_start = sel.data_ptr()
+            sel_end = sel_start + sel.numel() * sel.element_size()
+            assert sel_end <= slab_start or sel_start >= slab_end, (
+                "selected_positions must not alias DecoderScratch.overlay_slab when dedicated_selected_positions=True"
+            )
+
+            sentinel = torch.arange(sel.numel(), dtype=torch.int32).view_as(sel)
+            sel.copy_(sentinel)
+            # Poison every byte of overlay_slab (simulating trailing GDP / dense-FFN writes).
+            scratch.overlay_slab.fill_(0xFF)
+            assert torch.equal(sel, sentinel)
+
+            if tokens >= 8:
+                sliced = scratch.rows(4)
+                assert sliced.sparse_mqa.indexer is not None
+                assert torch.equal(sliced.sparse_mqa.indexer.selected_positions, sentinel[:4])
 
 
 def test_weight_loader_overlay_validation_copy_and_passthrough_cpu(
@@ -2287,11 +2417,10 @@ def _make_synthetic_decoder_weights(
                 output_dim=gdp.output_dim,
                 local_heads=gdp.n_v_heads,
             )
-            ffn = None
-            ffn_norm = None
-            ffn_conn = None
         else:
             mixer = mtp_weights.attention
+
+        if spec.is_moe:
             ffn = LatentMoEWeights(
                 shortcut_read_logit=torch.zeros((num_res,), dtype=torch.float32, device=device),
                 shortcut_norm=mtp_weights.ffn.shortcut_norm,
@@ -2305,6 +2434,17 @@ def _make_synthetic_decoder_weights(
             )
             ffn_norm = torch.ones((dim,), dtype=torch.bfloat16, device=device)
             ffn_conn = _wr()
+        elif spec.is_dense_ffn:
+            ffn = UngatedMLPWeights(
+                w1=torch.randn((cfg.hidden_dim, dim), dtype=torch.bfloat16, device=device) * 0.02,
+                w2=torch.randn((dim, cfg.hidden_dim), dtype=torch.bfloat16, device=device) * 0.02,
+            )
+            ffn_norm = torch.ones((dim,), dtype=torch.bfloat16, device=device)
+            ffn_conn = _wr()
+        else:
+            ffn = None
+            ffn_norm = None
+            ffn_conn = None
         blocks.append(
             BlockWeights(
                 spec=spec,
@@ -2427,3 +2567,249 @@ def test_speculative_width1_round_skips_decode_lane_lookup_when_batch_exceeds_de
             if round_op is not None:
                 round_op.close()
             session.close()
+
+
+@torch.no_grad()
+def test_decoder_trailing_gdp_and_dense_ffn_preserves_donor_selected_positions_cuda(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify trailing GDP + dense-FFN blocks after the final sparse_mqa block never overwrite donor selected_positions."""
+    from b12x.preparation import PreparationSession
+    from hyperflare_recipes.recipes.mistral5.attention import PreparedSparseMQA
+    from hyperflare_recipes.recipes.mistral5.bootstrap import _decoder_scratch_tensors
+    from hyperflare_recipes.recipes.mistral5.decoder import (
+        DecoderScratch,
+        DecoderWorkspaces,
+        Mistral5Metadata,
+        PreparedMistral5Decoder,
+    )
+    from ignition.preparation.triton import launch_triton, prepare_triton
+
+    device = _require_cuda()
+    torch.manual_seed(321)
+
+    # Pattern mirrors NemoChonk Nano's tail (*E followed by ME and M- trailing GDP + dense-FFN blocks).
+    cfg = Mistral5Config.from_dict(
+        _canonical_mistral5_config_dict(
+            pattern="M*EMEM-",
+            dim=512,
+            head_dim=256,
+            n_heads=16,
+            vocab_size=512,
+            num_experts=8,
+            num_experts_per_tok=2,
+            expert_hidden_dim=256,
+            expert_latent_dim=256,
+            topk=DONOR_TOPK,
+        )
+    )
+    cfg = replace(
+        cfg,
+        hidden_dim=1024,
+        gdp=replace(cfg.gdp, n_qk_heads=4, n_v_heads=4, qk_head_dim=128, v_head_dim=64),
+    )
+    sparse_indices = [b.block_idx for b in cfg.blocks if b.is_sparse_mqa]
+    assert sparse_indices == [1]
+    assert cfg.blocks[2].is_gdp and cfg.blocks[2].is_moe
+    assert cfg.blocks[3].is_gdp and cfg.blocks[3].is_dense_ffn
+
+    mtp_w = _make_synthetic_mtp_weights(cfg, device, include_indexer=True, include_gkv=False)
+    weights = _make_synthetic_decoder_weights(cfg, device, mtp_weights=mtp_w)
+    pool = Mistral5StatePool.for_model(
+        cfg,
+        slots=4,
+        pages=16,
+        device=device,
+        speculative_tokens=3,
+        include_mtp=True,
+        mtp_trailing_pages=False,
+        include_donor_indices=True,
+        mtp_local_window=32,
+    )
+
+    session = PreparationSession(device=device, autotune=False)
+    prefill_decoder = None
+    decode_decoder = None
+    try:
+        workspaces = DecoderWorkspaces.create(device, stream_overlap=False, runtime=None)
+
+        # Negative control: aliased overlay_slab scratch (including .rows() slices) is rejected when include_donor_indices=True.
+        aliased_scratch = DecoderScratch.allocate(
+            16, cfg, device, world_size=1, logit_rows=1, compute_logits=True, dedicated_selected_positions=False
+        )
+        for bad_cap, bad_scratch in ((16, aliased_scratch), (8, aliased_scratch.rows(8))):
+            bad_meta = Mistral5Metadata.allocate(bad_cap, 1, 8, device, shared_page_table=True, logit_rows=1)
+            with pytest.raises(ValueError, match="dedicated_selected_positions=True"):
+                PreparedMistral5Decoder(
+                    weights,
+                    pool,
+                    bad_meta,
+                    mode="prefill",
+                    session=session,
+                    workspace=workspaces.main,
+                    scratch=bad_scratch,
+                    name=f"bad_aliased_prefill_{bad_cap}",
+                    stream_overlap=False,
+                )
+
+        # 1. Prefill path with shared_prefill_scratch allocated with dedicated_selected_positions=True.
+        prefill_cap = 16
+        shared_prefill_scratch = DecoderScratch.allocate(
+            prefill_cap,
+            cfg,
+            device,
+            world_size=1,
+            logit_rows=1,
+            compute_logits=True,
+            dedicated_selected_positions=pool.include_donor_indices,
+        )
+        assert shared_prefill_scratch.sparse_mqa.indexer is not None
+        collected_ids = {id(t) for t in _decoder_scratch_tensors(shared_prefill_scratch)}
+        assert id(shared_prefill_scratch.sparse_mqa.indexer.selected_positions) in collected_ids
+
+        prefill_meta = Mistral5Metadata.allocate(
+            prefill_cap, 1, 8, device, shared_page_table=True, logit_rows=1
+        )
+        prefill_decoder = PreparedMistral5Decoder(
+            weights,
+            pool,
+            prefill_meta,
+            mode="prefill",
+            session=session,
+            workspace=workspaces.main,
+            scratch=shared_prefill_scratch.rows(prefill_cap),
+            name="trailing_gdp_prefill",
+            stream_overlap=False,
+        )
+
+        # 2. Decode path with scratch=None (internal DecoderScratch.allocate driven by pool.include_donor_indices=True).
+        decode_meta = Mistral5Metadata.allocate(1, 1, 8, device, logit_rows=1)
+        decode_decoder = PreparedMistral5Decoder(
+            weights,
+            pool,
+            decode_meta,
+            mode="decode",
+            session=session,
+            workspace=workspaces.main,
+            name="trailing_gdp_decode",
+            stream_overlap=False,
+        )
+
+        # Hook PreparedSparseMQA.__call__ to snapshot Block 1 (*E) selected_positions and overlay_slab
+        # immediately before trailing Blocks 2 (ME) and 3 (M-) execute.
+        captures: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        orig_mqa_call = PreparedSparseMQA.__call__
+        tracked_mixers = {
+            id(prefill_decoder.blocks[1].mixer): prefill_decoder,
+            id(decode_decoder.blocks[1].mixer): decode_decoder,
+        }
+
+        def _recording_mqa_call(self, x, *args, **kwargs):
+            out = orig_mqa_call(self, x, *args, **kwargs)
+            dec = tracked_mixers.get(id(self))
+            if dec is not None:
+                assert dec.scratch.sparse_mqa.indexer is not None
+                assert dec.scratch.overlay_slab is not None
+                captures[id(self)] = (
+                    dec.scratch.sparse_mqa.indexer.selected_positions.clone(),
+                    dec.scratch.overlay_slab.clone(),
+                )
+            return out
+
+        monkeypatch.setattr(PreparedSparseMQA, "__call__", _recording_mqa_call)
+
+        prompt_len = 12
+        prompt_tokens = torch.arange(1, prompt_len + 1, dtype=torch.int32, device=device)
+        prefill_meta.populate_single_sequence(prompt_tokens, start_pos=0, state_slot=1, page_ids=[0, 1])
+        prefill_meta.logit_row_indices[0] = prompt_len - 1
+        embed_out = prefill_decoder.embedding()
+        prefill_decoder.forward_embeddings(embed_out)
+        torch.cuda.synchronize(device)
+
+        expected_prefill_sel, prefill_slab_after_b1 = captures[id(prefill_decoder.blocks[1].mixer)]
+        # Confirm trailing Blocks 2 (ME) and 3 (M-) genuinely overwrote overlay_slab bytes.
+        assert prefill_decoder.scratch.overlay_slab is not None
+        assert not torch.equal(prefill_decoder.scratch.overlay_slab, prefill_slab_after_b1)
+        # Confirm dedicated selected_positions stayed bit-exact across Blocks 2 and 3.
+        assert prefill_decoder.scratch.sparse_mqa.indexer is not None
+        sel_after_prefill = prefill_decoder.scratch.sparse_mqa.indexer.selected_positions
+        assert torch.equal(sel_after_prefill, expected_prefill_sel)
+        # Confirm non-trivial valid top-K indices were produced for the last prompt row.
+        last_row_indices = sel_after_prefill[prompt_len - 1]
+        assert int((last_row_indices >= 0).sum().item()) == prompt_len
+
+        # Persist through _save_donor_selected_positions_kernel into pool.donor_selected_positions and verify exact match.
+        active = torch.ones((1,), dtype=torch.int32, device=device)
+        save_grid = (1, DONOR_TOPK // 256, 1)
+        save_opts = dict(TOPK=DONOR_TOPK, BLOCK_K=256, num_warps=4)
+        save_prog = prepare_triton(
+            _save_donor_selected_positions_kernel,
+            (
+                sel_after_prefill,
+                prefill_meta.logit_row_indices,
+                pool.donor_selected_positions,
+                prefill_meta.gdp.final_state_indices,
+                active,
+                sel_after_prefill.stride(0),
+                pool.donor_selected_positions.stride(0),
+            ),
+            save_grid,
+            **save_opts,
+        ).compiled
+        pool.donor_selected_positions[1].fill_(-7)
+        launch_triton(
+            _save_donor_selected_positions_kernel,
+            save_prog,
+            (
+                sel_after_prefill,
+                prefill_meta.logit_row_indices,
+                pool.donor_selected_positions,
+                prefill_meta.gdp.final_state_indices,
+                active,
+                sel_after_prefill.stride(0),
+                pool.donor_selected_positions.stride(0),
+            ),
+            save_grid,
+            **save_opts,
+        )
+        torch.cuda.synchronize(device)
+        assert torch.equal(pool.donor_selected_positions[1], expected_prefill_sel[prompt_len - 1])
+
+        decode_meta.populate_single_sequence([42], start_pos=prompt_len, state_slot=1, page_ids=[0, 1], fresh=False)
+        decode_meta.logit_row_indices[0] = 0
+        dec_embed = decode_decoder.embedding()
+        decode_decoder.forward_embeddings(dec_embed)
+        torch.cuda.synchronize(device)
+
+        expected_dec_sel, dec_slab_after_b1 = captures[id(decode_decoder.blocks[1].mixer)]
+        assert decode_decoder.scratch.overlay_slab is not None
+        assert not torch.equal(decode_decoder.scratch.overlay_slab, dec_slab_after_b1)
+        assert decode_decoder.scratch.sparse_mqa.indexer is not None
+        sel_after_decode = decode_decoder.scratch.sparse_mqa.indexer.selected_positions
+        assert torch.equal(sel_after_decode, expected_dec_sel)
+        assert int((sel_after_decode[0] >= 0).sum().item()) == prompt_len + 1
+
+        pool.donor_selected_positions[1].fill_(-9)
+        launch_triton(
+            _save_donor_selected_positions_kernel,
+            save_prog,
+            (
+                sel_after_decode,
+                decode_meta.logit_row_indices,
+                pool.donor_selected_positions,
+                decode_meta.gdp.final_state_indices,
+                active,
+                sel_after_decode.stride(0),
+                pool.donor_selected_positions.stride(0),
+            ),
+            save_grid,
+            **save_opts,
+        )
+        torch.cuda.synchronize(device)
+        assert torch.equal(pool.donor_selected_positions[1], expected_dec_sel[0])
+    finally:
+        if decode_decoder is not None:
+            decode_decoder.close()
+        if prefill_decoder is not None:
+            prefill_decoder.close()
+        session.close()

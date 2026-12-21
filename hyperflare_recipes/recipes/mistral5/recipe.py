@@ -306,11 +306,18 @@ def _local_mtp_ring_row_bytes(window: int) -> int:
     return 2 * plane_bytes
 
 
+@dataclass
+class _OverlayMetadata:
+    """Stat-cached safetensors overlay header flags and lazy SHA-256 digest."""
+
+    has_global_kv_tap: bool | None = None
+    has_mtp_experts: bool | None = None
+    sha256: str | None = None
+
+
 _MAX_SAFETENSORS_HEADER_BYTES = 64 << 20
 _OVERLAY_CACHE_MAX_ENTRIES = 64
-_OVERLAY_GKV_CACHE: dict[tuple[str, int, int], bool] = {}
-_OVERLAY_MTP_EXPERTS_CACHE: dict[tuple[str, int, int], bool] = {}
-_OVERLAY_SHA256_CACHE: dict[tuple[str, int, int], str] = {}
+_OVERLAY_METADATA_CACHE: dict[tuple[str, int, int], _OverlayMetadata] = {}
 
 
 def _overlay_stat_key(path: str | Path) -> tuple[Path, tuple[str, int, int]] | None:
@@ -342,46 +349,50 @@ def _read_safetensors_header(resolved: Path) -> dict[str, Any] | None:
     return header if isinstance(header, dict) else None
 
 
-def _overlay_has_global_kv_tap(path: str | Path | None) -> bool:
-    """Return True when a safetensors MTP overlay header declares GlobalKVTap tensors."""
+def _get_overlay_metadata(cache_key: tuple[str, int, int]) -> _OverlayMetadata:
+    cached = _OVERLAY_METADATA_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    if len(_OVERLAY_METADATA_CACHE) >= _OVERLAY_CACHE_MAX_ENTRIES:
+        _OVERLAY_METADATA_CACHE.clear()
+    meta = _OverlayMetadata()
+    _OVERLAY_METADATA_CACHE[cache_key] = meta
+    return meta
+
+
+def _overlay_header_metadata(path: str | Path | None) -> _OverlayMetadata | None:
     if path is None:
-        return False
+        return None
     stat_info = _overlay_stat_key(path)
     if stat_info is None:
-        return False
+        return None
     resolved, cache_key = stat_info
-    cached = _OVERLAY_GKV_CACHE.get(cache_key)
-    if cached is not None:
+    cached = _OVERLAY_METADATA_CACHE.get(cache_key)
+    if cached is not None and cached.has_global_kv_tap is not None and cached.has_mtp_experts is not None:
         return cached
     header = _read_safetensors_header(resolved)
     if header is None:
-        return False
-    has_gkv = any(key != "__metadata__" and key.startswith("mtp_layers.0.global_kv_tap.") for key in header)
-    if len(_OVERLAY_GKV_CACHE) >= _OVERLAY_CACHE_MAX_ENTRIES:
-        _OVERLAY_GKV_CACHE.clear()
-    _OVERLAY_GKV_CACHE[cache_key] = has_gkv
-    return has_gkv
+        return None
+    meta = _get_overlay_metadata(cache_key)
+    meta.has_global_kv_tap = any(
+        key != "__metadata__" and key.startswith("mtp_layers.0.global_kv_tap.") for key in header
+    )
+    meta.has_mtp_experts = any(
+        key != "__metadata__" and key.startswith("mtp_layers.0.experts.") for key in header
+    )
+    return meta
+
+
+def _overlay_has_global_kv_tap(path: str | Path | None) -> bool:
+    """Return True when a safetensors MTP overlay header declares GlobalKVTap tensors."""
+    meta = _overlay_header_metadata(path)
+    return bool(meta is not None and meta.has_global_kv_tap)
 
 
 def _overlay_has_mtp_experts(path: str | Path | None) -> bool:
     """Return True when a safetensors MTP overlay header overrides routed MTP experts."""
-    if path is None:
-        return False
-    stat_info = _overlay_stat_key(path)
-    if stat_info is None:
-        return False
-    resolved, cache_key = stat_info
-    cached = _OVERLAY_MTP_EXPERTS_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-    header = _read_safetensors_header(resolved)
-    if header is None:
-        return False
-    has_experts = any(key != "__metadata__" and key.startswith("mtp_layers.0.experts.") for key in header)
-    if len(_OVERLAY_MTP_EXPERTS_CACHE) >= _OVERLAY_CACHE_MAX_ENTRIES:
-        _OVERLAY_MTP_EXPERTS_CACHE.clear()
-    _OVERLAY_MTP_EXPERTS_CACHE[cache_key] = has_experts
-    return has_experts
+    meta = _overlay_header_metadata(path)
+    return bool(meta is not None and meta.has_mtp_experts)
 
 
 def _overlay_sha256(path: str | Path) -> str:
@@ -390,17 +401,16 @@ def _overlay_sha256(path: str | Path) -> str:
     if stat_info is None:
         raise UsageError(f"--mtp-overlay file does not exist: {Path(path).expanduser()}")
     resolved, cache_key = stat_info
-    cached = _OVERLAY_SHA256_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
+    cached = _OVERLAY_METADATA_CACHE.get(cache_key)
+    if cached is not None and cached.sha256 is not None:
+        return cached.sha256
     try:
         with resolved.open("rb") as handle:
             digest = hashlib.file_digest(handle, "sha256").hexdigest()
     except OSError as exc:
         raise UsageError(f"failed to read --mtp-overlay file {resolved}: {exc}") from exc
-    if len(_OVERLAY_SHA256_CACHE) >= _OVERLAY_CACHE_MAX_ENTRIES:
-        _OVERLAY_SHA256_CACHE.clear()
-    _OVERLAY_SHA256_CACHE[cache_key] = digest
+    meta = _get_overlay_metadata(cache_key)
+    meta.sha256 = digest
     return digest
 
 

@@ -77,6 +77,9 @@ def validate_donor_blocks(config: Mistral5Config) -> None:
             f"block with has_indexer=True, got mixer_type={idx_block.mixer_type!r}, "
             f"has_indexer={idx_block.has_indexer}"
         )
+    # DecoderScratch.allocate(..., dedicated_selected_positions=True) keeps
+    # selected_positions outside overlay_slab so trailing GDP / dense-FFN blocks
+    # after DONOR_INDEXER_BLOCK_IDX cannot overwrite its top-K indices.
     sparse_indices = [block.block_idx for block in config.blocks if block.is_sparse_mqa]
     if not sparse_indices or sparse_indices[-1] != DONOR_INDEXER_BLOCK_IDX:
         raise ValueError(
@@ -1134,6 +1137,11 @@ class PreparedMistral5GlobalKVTap:
                 f"donor_selected_positions must have shape {(rows, k_sel)}, "
                 f"got {tuple(donor_selected_positions.shape)}"
             )
+        if donor_selected_positions.stride(-1) != 1:
+            raise ValueError(
+                "donor_selected_positions must have unit inner-dimension stride (stride(-1) == 1), "
+                f"got strides {tuple(donor_selected_positions.stride())}"
+            )
         if target_page_tables.ndim != 2:
             raise ValueError(
                 f"target_page_tables must be 2D [>=rows, max_pages], got shape {tuple(target_page_tables.shape)}"
@@ -1146,10 +1154,20 @@ class PreparedMistral5GlobalKVTap:
             raise ValueError(
                 f"target_page_tables page count {target_page_tables.shape[1]} != configured max_pages {max_pages}"
             )
+        if target_page_tables.stride(-1) != 1:
+            raise ValueError(
+                "target_page_tables must have unit inner-dimension stride (stride(-1) == 1), "
+                f"got strides {tuple(target_page_tables.stride())}"
+            )
         if committed_lens.ndim != 1 or committed_lens.shape[0] < rows:
             raise ValueError(
                 f"committed_lens must be 1D with at least {rows} entries, "
                 f"got shape {tuple(committed_lens.shape)}"
+            )
+        if committed_lens.stride(-1) != 1:
+            raise ValueError(
+                "committed_lens must have unit stride (stride(-1) == 1), "
+                f"got strides {tuple(committed_lens.stride())}"
             )
 
     def prepare_round_slots(

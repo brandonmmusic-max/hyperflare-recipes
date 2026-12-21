@@ -200,7 +200,7 @@ class Mistral5StatePool(PagedStateStorage):
     config: Mistral5Config
     shard: TensorParallelShard | None
     speculative_tokens: int
-    include_mtp: bool
+    include_mtp_pages: bool
     mtp_trailing_pages: bool = False
     page_tokens: int = PAGE_TOKENS
     include_donor_indices: bool = False
@@ -247,7 +247,7 @@ class Mistral5StatePool(PagedStateStorage):
             config=config,
             shard=shard,
             speculative_tokens=speculative_tokens,
-            include_mtp=include_mtp_pages,
+            include_mtp_pages=include_mtp_pages,
             mtp_trailing_pages=bool(mtp_trailing_pages and include_mtp_pages),
             page_tokens=page_tokens,
             include_donor_indices=bool(include_donor_indices),
@@ -286,6 +286,11 @@ class Mistral5StatePool(PagedStateStorage):
                 "donor_selected_positions requires a Mistral5StatePool allocated with include_donor_indices=True"
             )
         return self.region("donor_selected_positions")
+
+    @property
+    def has_local_mtp(self) -> bool:
+        """Return True when MTP KV is stored in fixed per-slot local ring buffers."""
+        return self.mtp_local_window is not None
 
     def local_mtp_kv(self) -> tuple[torch.Tensor, torch.Tensor]:
         if self.mtp_local_window is None:
@@ -377,7 +382,7 @@ class Mistral5StatePool(PagedStateStorage):
 
     def mtp(self) -> SparseMQACacheView:
         """Return typed paged KV and DSA cache views for the MTP speculative drafter."""
-        if not self.include_mtp or self.config.mtp is None:
+        if not self.include_mtp_pages or self.config.mtp is None:
             raise ValueError("MTP storage was not allocated in this Mistral5StatePool")
         mtp_dsa = self.config.mtp.dsa if self.config.mtp.dsa is not None else self.config.dsa
         return self._sparse_view(
@@ -481,7 +486,7 @@ class Mistral5StatePool(PagedStateStorage):
         if (page_tables is None) != (consumed_list is None):
             raise ValueError("page_tables and consumed_tokens must be provided together")
         if draft_page_tables is not None:
-            if not self.include_mtp:
+            if not self.include_mtp_pages:
                 raise ValueError("draft_page_tables requires a Mistral5StatePool allocated with include_mtp=True")
             if page_tables is None or consumed_list is None:
                 raise ValueError("draft_page_tables requires page_tables and consumed_tokens")
@@ -539,7 +544,7 @@ class Mistral5StatePool(PagedStateStorage):
         if (page_tables is None) != (consumed_list is None):
             raise ValueError("page_tables and consumed_tokens must be provided together")
         if draft_page_tables is not None:
-            if not self.include_mtp:
+            if not self.include_mtp_pages:
                 raise ValueError("draft_page_tables requires a Mistral5StatePool allocated with include_mtp=True")
             if page_tables is None or consumed_list is None:
                 raise ValueError("draft_page_tables requires page_tables and consumed_tokens")
