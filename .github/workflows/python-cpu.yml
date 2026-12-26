@@ -173,6 +173,9 @@ jobs:
             tests/components/test_roce_reduce_scatter_addend.py \
             tests/components/test_head_exchange_ptx.py \
             tests/components/test_global_kv_tap_cpu.py \
+            tests/components/test_litetree_cpu.py \
+            tests/components/test_tree_broadcast_cpu.py \
+            tests/components/test_prediction_carry_cpu.py \
             tests/components/test_compressed_mla_split_swa.py \
             tests/components/test_functional_speculative_sampling.py \
             tests/components/test_vocabulary_filter.py \

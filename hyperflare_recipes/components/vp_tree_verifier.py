@@ -38,39 +38,6 @@ def _validate_carry_block(carry_block: int) -> int:
     return carry_block
 
 
-def _extract_topk_carry_from_logits(
-    verify_logits: torch.Tensor,
-    *,
-    topk: int = DEFAULT_CARRY_TOPK,
-    temperature: float = 1.0,
-    mask_id: int = DEFAULT_MASK_TOKEN_ID,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Extract normalized top-k verifier token IDs and probabilities without materializing full softmax."""
-    if verify_logits.ndim != 3:
-        raise ValueError(
-            f"verify_logits must have shape [B, W, V], got {tuple(verify_logits.shape)}"
-        )
-    scaled = (
-        verify_logits.float()
-        if temperature == 1.0
-        else (verify_logits.float() / float(temperature))
-    )
-    lse = torch.logsumexp(scaled, dim=-1, keepdim=True)
-    top_vals, top_ids = torch.topk(scaled, k=int(topk), dim=-1)
-    top_probs = torch.exp(top_vals - lse)
-    top_probs = torch.where(
-        top_ids != int(mask_id), top_probs, torch.zeros_like(top_probs)
-    )
-    denom = top_probs.sum(dim=-1, keepdim=True)
-    has_mass = denom > 1e-9
-    top_probs = torch.where(
-        has_mass, top_probs / denom.clamp_min(1e-9), torch.zeros_like(top_probs)
-    )
-    return top_ids.to(torch.int32).contiguous(), top_probs.to(
-        torch.float32
-    ).contiguous()
-
-
 @triton.jit
 def _rotl32(x, s: tl.constexpr):
     return ((x << s) | (x >> (32 - s))) & 0xFFFFFFFF
@@ -620,13 +587,12 @@ def sample_and_match_tree_verify(
                 sampled_tokens = z.argmax(dim=-1)
 
         if compute_carry_top8:
-            t_carry = (
-                float(temperature) if not isinstance(temperature, torch.Tensor) else 1.0
-            )
-            c_ids, c_probs = _extract_topk_carry_from_logits(
+            from .prediction_carry import extract_topk_carry_from_logits
+
+            c_ids, c_probs = extract_topk_carry_from_logits(
                 target_logits,
                 topk=carry_topk,
-                temperature=t_carry if t_carry > 0.0 else 1.0,
+                temperature=temperature,
                 mask_id=mask_token_id,
             )
             carry_top8_ids = c_ids
